@@ -1,0 +1,238 @@
+"""Matching strategies: how an incoming call is matched to a recorded event.
+
+This is the heart of replay and deliberately pluggable. The three-tier
+design (strict / ordered / fuzzy) exists because "did my change alter
+behavior?" and "let me poke around this old trace" need different
+tolerance:
+
+* strict  -- CI mode. The incoming call must be byte-identical (by
+             fingerprint) to the recorded one at this position. Any
+             drift is a DivergenceError. Use for regression tests.
+* ordered -- debugging mode. Serve by position; if the payload drifted,
+             warn but keep going. Kind/name mismatch is still an error
+             (serving a tool result to an LLM call helps nobody).
+* fuzzy   -- refactor mode. Within a look-ahead window of unconsumed
+             events, serve the most similar recorded call above a
+             threshold; skipped and drifted matches produce warnings.
+             Similarity is pluggable (lexical by default, embeddings
+             via rewind.set_similarity).
+* parallel -- concurrency mode. Serve by request IDENTITY (exact
+             fingerprint), not position: concurrent tool calls complete
+             in a different order every run, so each call is matched to
+             *its* recorded event regardless of arrival order. Identical
+             duplicate requests are served FIFO by recorded seq, which
+             keeps replay deterministic even then.
+"""
+
+from __future__ import annotations
+
+import warnings
+from typing import Any, Protocol
+
+from .errors import DivergenceError
+from .similarity import similarity
+from .trace import Event, Trace
+
+
+class Matcher(Protocol):
+    def match(
+        self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
+    ) -> Event: ...
+
+
+class ReplayDriftWarning(UserWarning):
+    """Ordered replay served a response for a request that drifted from the recording."""
+
+
+def _expect_event(cursor: int, kind: str, name: str, request: Any, trace: Trace) -> Event:
+    """Shared guard: there must be a next event and its kind/name must line up."""
+    if cursor >= len(trace.events):
+        raise DivergenceError(
+            step=cursor,
+            reason=(
+                f"the agent made call #{cursor} ({kind} '{name}') but the trace "
+                f"only has {len(trace.events)} events -- the run got longer than "
+                f"the recording"
+            ),
+            expected=None,
+            got={"kind": kind, "name": name, "request": request},
+        )
+    ev = trace.events[cursor]
+    if ev.kind != kind or ev.name != name:
+        raise DivergenceError(
+            step=cursor,
+            reason=(
+                f"expected {ev.kind} '{ev.name}' at this step, but the agent "
+                f"called {kind} '{name}' -- the control flow changed"
+            ),
+            expected=ev.summary(),
+            got={"kind": kind, "name": name, "request": request},
+        )
+    return ev
+
+
+class StrictMatcher:
+    """Fingerprint-exact positional matching. The CI-grade guarantee."""
+
+    def match(
+        self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
+    ) -> Event:
+        ev = _expect_event(cursor, kind, name, request, trace)
+        if ev.fingerprint != fp:
+            raise DivergenceError(
+                step=cursor,
+                reason=f"request payload for {kind} '{name}' differs from the recording",
+                expected=ev.summary(),
+                got={"kind": kind, "name": name, "request": request},
+            )
+        return ev
+
+
+class OrderedMatcher:
+    """Positional matching that tolerates payload drift (with a warning)."""
+
+    def match(
+        self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
+    ) -> Event:
+        ev = _expect_event(cursor, kind, name, request, trace)
+        if ev.fingerprint != fp:
+            warnings.warn(
+                f"step {cursor}: request for {kind} '{name}' drifted from the "
+                f"recording; serving the recorded response anyway (match='ordered').",
+                ReplayDriftWarning,
+                stacklevel=4,
+            )
+        return ev
+
+
+class FuzzyMatchWarning(UserWarning):
+    """Fuzzy replay served an approximate or out-of-position match."""
+
+
+class FuzzyMatcher:
+    """Best-similarity matching within a look-ahead window.
+
+    Semantics (deliberate):
+    * Only events with the same kind AND name are candidates -- similarity
+      never excuses serving a tool result to an LLM call.
+    * An exact fingerprint hit anywhere in the window wins immediately.
+    * Otherwise the highest-similarity candidate >= threshold is served.
+    * Serving an event CONSUMES everything before it in the window (the
+      cursor jumps); skipped events are reported via warning. Replay never
+      goes backwards -- that would let one recorded response answer two
+      different calls, which is a lie.
+    """
+
+    def __init__(self, threshold: float = 0.6, window: int = 8) -> None:
+        if not 0.0 < threshold <= 1.0:
+            raise ValueError("threshold must be in (0, 1]")
+        self.threshold = threshold
+        self.window = window
+
+    def match(
+        self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
+    ) -> Event:
+        if cursor >= len(trace.events):
+            # Same guard as positional matchers: the run outgrew the trace.
+            _expect_event(cursor, kind, name, request, trace)
+
+        candidates = trace.events[cursor : cursor + self.window]
+        best: Event | None = None
+        best_sim = 0.0
+        for ev in candidates:
+            if ev.kind != kind or ev.name != name:
+                continue
+            if ev.fingerprint == fp:
+                best, best_sim = ev, 1.0
+                break
+            sim = similarity(ev.request, request)
+            if sim > best_sim:
+                best, best_sim = ev, sim
+
+        if best is None or best_sim < self.threshold:
+            raise DivergenceError(
+                step=cursor,
+                reason=(
+                    f"no recorded {kind} '{name}' within the next "
+                    f"{len(candidates)} events is similar enough "
+                    f"(best={best_sim:.2f}, threshold={self.threshold})"
+                ),
+                expected=trace.events[cursor].summary(),
+                got={"kind": kind, "name": name, "request": request},
+            )
+
+        if best.seq != cursor:
+            warnings.warn(
+                f"fuzzy match skipped {best.seq - cursor} recorded event(s) "
+                f"(steps {cursor}..{best.seq - 1}) to serve step {best.seq}.",
+                FuzzyMatchWarning,
+                stacklevel=4,
+            )
+        elif best_sim < 1.0:
+            warnings.warn(
+                f"step {best.seq}: served approximate match for {kind} "
+                f"'{name}' (similarity={best_sim:.2f}).",
+                FuzzyMatchWarning,
+                stacklevel=4,
+            )
+        return best
+
+
+class ParallelMatcher:
+    """Identity-based matching for concurrent calls.
+
+    Completion order of parallel tool calls (asyncio.gather, thread pools)
+    is nondeterministic, so positional matching would report divergence on
+    a perfectly healthy run. This matcher serves each incoming call the
+    unconsumed recorded event with the SAME exact fingerprint (kind + name
+    + request), wherever it sits in the trace:
+
+    * order-independent: A,B recorded / B,A replayed both work;
+    * exact: payload drift is a DivergenceError, like `strict` -- this is
+      still a CI-grade guarantee, just order-free;
+    * duplicate-safe: two byte-identical requests consume their recorded
+      events FIFO by seq, so replay stays deterministic even then.
+    """
+
+    def __init__(self) -> None:
+        self.consumed: set[int] = set()
+
+    def match(
+        self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
+    ) -> Event:
+        nearest: Event | None = None
+        for ev in trace.events:
+            if ev.seq in self.consumed:
+                continue
+            if ev.fingerprint == fp:
+                self.consumed.add(ev.seq)
+                return ev
+            if nearest is None and ev.kind == kind and ev.name == name:
+                nearest = ev  # best hint for the error message
+        raise DivergenceError(
+            step=cursor,
+            reason=(
+                f"no unconsumed recorded event matches this {kind} '{name}' "
+                f"by identity (match='parallel' requires an exact request "
+                f"match; {len(trace.events) - len(self.consumed)} events remain)"
+            ),
+            expected=nearest.summary() if nearest is not None else None,
+            got={"kind": kind, "name": name, "request": request},
+        )
+
+
+_REGISTRY: dict[str, type] = {
+    "strict": StrictMatcher,
+    "ordered": OrderedMatcher,
+    "fuzzy": FuzzyMatcher,
+    "parallel": ParallelMatcher,
+}
+
+
+def get_matcher(name: str) -> Matcher:
+    try:
+        return _REGISTRY[name]()  # type: ignore[no-any-return]
+    except KeyError:
+        raise ValueError(
+            f"unknown match strategy {name!r}; available: {sorted(_REGISTRY)}"
+        ) from None

@@ -1,0 +1,63 @@
+"""Live debugging hooks: on_step callbacks and break_at breakpoints."""
+
+from __future__ import annotations
+
+import sys
+
+import rewind
+from rewind.mock import NeverCalled
+
+from conftest import Backend, make_agent
+
+
+def _record(trace_path):
+    backend = Backend(rewind.ScriptedLLM(["TOOL:alpha", "TOOL:beta", "FINAL:done"]))
+    agent = make_agent(backend)
+    with rewind.record(trace_path):
+        agent("task")
+    return trace_path  # events: 0 llm, 1 tool, 2 llm, 3 tool, 4 llm
+
+
+def test_on_step_sees_every_served_event(trace_path):
+    _record(trace_path)
+    backend = Backend(NeverCalled())
+    agent = make_agent(backend)
+
+    seen: list[tuple[int, str]] = []
+    with rewind.replay(trace_path, on_step=lambda ev: seen.append((ev.seq, ev.kind))):
+        agent("task")
+    assert seen == [(0, "llm"), (1, "tool"), (2, "llm"), (3, "tool"), (4, "llm")]
+
+
+def test_break_at_pauses_mid_flight(trace_path, monkeypatch):
+    """breakpoint() fires exactly once, at step K, while the agent is live."""
+    _record(trace_path)
+    backend = Backend(NeverCalled())
+    agent = make_agent(backend)
+
+    hits: list[int] = []
+
+    def fake_debugger(*a, **k):
+        # The session cursor proves the agent is paused mid-run, not after.
+        s = rewind.current_session()
+        assert s is not None
+        hits.append(s.cursor)
+
+    monkeypatch.setattr(sys, "breakpointhook", fake_debugger)
+    with rewind.replay(trace_path, break_at=2):
+        result = agent("task")
+    assert hits == [3]  # paused once, right after step 2 was served
+    assert result["final"] == "FINAL:done"
+
+
+def test_break_at_no_match_never_fires(trace_path, monkeypatch):
+    _record(trace_path)
+    backend = Backend(NeverCalled())
+    agent = make_agent(backend)
+
+    def boom(*a, **k):
+        raise AssertionError("breakpoint fired for a step that never happens")
+
+    monkeypatch.setattr(sys, "breakpointhook", boom)
+    with rewind.replay(trace_path, break_at=99):
+        agent("task")
