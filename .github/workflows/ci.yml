@@ -18,5 +18,6 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: ruff check src tests
+      - run: mypy src/rewind
       - run: pytest
       # $0 forever: no test touches a network or an API key.

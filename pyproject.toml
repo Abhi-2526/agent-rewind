@@ -56,6 +56,12 @@ addopts = "-q -p pytester"
 line-length = 100
 target-version = "py310"
 
+# The e2e scenario scripts are standalone, subprocess-driven battle-tested
+# assets (see tests/e2e/test_scenarios.py); they keep their compact script
+# style. The runner and everything else stay fully linted.
+[tool.ruff.lint.per-file-ignores]
+"tests/e2e/scenarios/*" = ["E4", "E5", "E7", "F401"]
+
 [tool.mypy]
 strict = true
 python_version = "3.10"

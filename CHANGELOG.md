@@ -2,6 +2,119 @@
 
 ## 0.5.0 (unreleased)
 
+- Feature: **patch-time SDK self-checks** (`PatchGapWarning`, exported).
+  rewind hooks SDK internals that can move in any point release; previously a
+  moved layout was discovered mid-run (call-site warnings) or not until
+  replay. `patch_*()` now warns at patch time, once per gap, when a namespace
+  imported fine but an expected class/method is missing (e.g. the
+  `ResponsesWithStreamingResponse` seam the Agents SDK's streaming rides), and
+  a revival canary warns if the SDK's `construct_type` is gone (replay would
+  degrade to dicts). Old SDKs that legitimately predate a namespace stay
+  silent. A new README **Compatibility** section states the tested SDK ranges
+  and exactly how each miss degrades, and a weekly `sdk-canary` CI workflow
+  runs the suite against the *latest* openai/anthropic/litellm/mcp releases
+  to catch upstream movement before users do.
+- Fix: replayed provider errors now carry a synthetic **`e.response` shim**
+  exposing `status_code`, `headers`, and the error body via `.text`/`.json()`
+  — recorded from the live response's scalars (redactor-visible) — so
+  retry-after backoff recovery that reads `e.response.headers` reproduces
+  offline. Attributes that were never recordable (`e.response.request`, live
+  connections) raise an AttributeError naming rewind instead of a mystery.
+  Documented precisely in Known limitations.
+- Simplified: the `_streaming_shim_active` contextvar is gone — the
+  with_streaming_response shim now signals its inner patched call through the
+  same `_provider_depth` re-entrancy mechanism every other nested provider
+  call uses. One concept, one mechanism; behavior unchanged.
+- Tests: the real-framework end-to-end battery is now **committed** at
+  `tests/e2e/` (13 scenario scripts + a parametrized runner that skips per
+  missing framework), instead of living outside the repo. New coverage for
+  the previously untested release claims: multimodal payloads (base64
+  image parts through real openai chat + Responses, byte-exact image-bytes
+  tool results), LangGraph **parallel fan-out** replayed with
+  `match="parallel"`, cross-process record → replay → `fork`-resume →
+  replay (fresh interpreters, varied `PYTHONHASHSEED`; plus a real
+  Agents-SDK cross-process variant), genuine multi-thread recording through
+  a patched provider + `patch_thread_pool()` with identity-based replay,
+  CLI price-override/diff-exit-code/stepper-fallback paths, and a scale
+  characterization test (5k events / ~22 MB: load ~0.1 s, strict replay
+  ~0.25 s) pinning the documented in-memory ceiling.
+- Docs: Known limitations now state the whole-trace-in-RAM design and its
+  real ceiling (payload bytes, not step count) with mitigation guidance;
+  indexed/lazy loading + opt-in gzip added to the roadmap.
+- Refactor: the eight near-identical provider wrapper bodies in
+  `integrations.py` (sync/async × create/parse × chat / Responses / anthropic /
+  anthropic-beta, plus litellm) are now ONE shared wrapper ladder driven by
+  per-surface `_Surface` descriptors. Behavior, event names, and recorded
+  shapes are unchanged (the full suite passes without test edits); adding a
+  provider surface is now a descriptor plus an installer line, and a fix to
+  the ladder lands on every surface at once.
+- Fix (found by the refactor's contract test): a **nested provider stream**
+  was recorded twice. `intercept()` guards nested provider calls (litellm
+  driving the openai SDK records once), but `stream_intercept` had no such
+  guard, so `stream=True` through a wrapping provider recorded the same
+  logical stream as two events — desyncing positional replay. The stream
+  record path now sets the same re-entrancy depth around its live open, and
+  `stream_intercept` passes nested provider streams through.
+- Fix: **mid-stream** replayed errors are now catchable as the original
+  provider class too. The error-recovery fix below covered errors served from
+  `Event.error`, but an error raised DURING stream iteration was re-raised as a
+  plain `ReplayedError` with `step=-1` — an agent that catches a provider error
+  around its stream loop and retries recorded fine and then crashed on replay.
+  `ReplayStream`/`AsyncReplayStream` now raise via `make_replayed_error` and
+  carry the real step (`Session.handle_stream` tags the served payload with the
+  event seq). The anthropic `messages.stream()` helper additionally DROPPED
+  mid-stream errors entirely (recorded as a plain truncation, replay silently
+  ended the stream); its recording tap now finalizes with the error, and
+  replayed streams re-raise it after the consumed events — from iteration,
+  `text_stream`, and `get_final_message()` alike.
+- Fix: `rewind stats` / `account()` now find the usage and model recorded in
+  **OpenAI Responses API streams** (the Agents SDK path), where they ride on
+  the terminal `response.completed` event under `chunk["response"]` rather
+  than top-level. Such traces previously reported "no recorded usage" even
+  though the usage was demonstrably in the file.
+- Fix: the built-in price table no longer silently misbills newer model
+  families via longest-prefix fallback: `gpt-4.1` matched the original `gpt-4`
+  key ($30/$60 vs $2/$8 — a 15x overestimate with `priced=True`), `o1-pro`
+  matched `o1` (a 10x underestimate). `price_for` now refuses to let a
+  digit-final key capture a dotted version bump (dated snapshots like
+  `gpt-4-0613` / `gpt-4o-2024-08-06` still match), and the table adds the
+  gpt-4.1/gpt-4.5/gpt-5, o1-pro/o3/o3-pro/o4-mini, and claude-opus-4/-4-1 /
+  claude-sonnet-4 families. Unknown stays loudly `unpriced`, never guessed.
+- Fix: `replay(..., require_full_consumption=True)` now counts events actually
+  **served** rather than cursor progress, so a fuzzy match that skipped past
+  recorded events fails the gate instead of silently satisfying it ("the whole
+  trace replayed" now means every event was delivered). The
+  `UnconsumedEventsWarning` message reports the served count the same way.
+- Changed: the session lock now covers only the stateful core (match decision,
+  seq reservation, event append). Request canonicalization — including the
+  user's `redact=` callable — runs before it, and replay delivery (`on_step`,
+  a `break_at` debugger pause, raising a replayed error) runs after it, so a
+  slow redactor no longer serializes concurrent recording and sitting at a
+  breakpoint no longer freezes other threads' replayed calls. (In
+  multi-threaded replays, `on_step` callbacks may now interleave across
+  threads; single-threaded behavior is unchanged.)
+- Feature: `ReviveFallbackWarning` (exported) fires — once per payload type —
+  when replay cannot revive a recorded payload into its SDK type and serves
+  the raw dict instead (SDK missing at replay time, or its private internals
+  moved). Previously this degraded silently and surfaced as a mystery
+  `'dict' object has no attribute ...` inside the framework.
+- Feature: the pytest marker forwards `normalize=` and `redact=` —
+  `@pytest.mark.rewind_trace("golden.rewind", normalize=drop_volatile)` — so
+  golden-trace tests of volatile-prompt agents work under strict matching and
+  recorded goldens can be scrubbed, matching the context-manager API.
+- Fix: a dict **key** that degrades to its repr now emits
+  `LossySerializationWarning` at record time like a value would (the "you
+  learn about fidelity loss while you can still fix it" promise covers both).
+- Fix: patch bookkeeping (`_install_patch` refcounts) is now thread-safe;
+  concurrent `patch_*()` calls from two threads could previously double-wrap a
+  target and leak interception past the last `unpatch()`.
+- Fix: `fork()` with a custom matcher that declares `positional = False` but
+  lacks `serve_prefix()` now raises a `TypeError` spelling out the contract at
+  entry, instead of an opaque mid-run `AssertionError`.
+- CI/typing: `mypy --strict` is green again and runs in CI alongside ruff and
+  pytest (two latent errors fixed: the synthetic replayed-error class
+  construction in `errors.py`, and a context-manager `__exit__` annotation in
+  `integrations.py`).
 - Feature: `normalize=` hook on `record()`/`replay()`/`fork()` canonicalizes a
   request's replay **identity** before it is fingerprinted, so an agent that
   stamps volatile data into prompts (a timestamp, uuid, per-run id, or a

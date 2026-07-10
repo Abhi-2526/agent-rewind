@@ -228,3 +228,24 @@ def test_fork_parallel_live_suffix_seq_does_not_collide_with_prefix(trace_path, 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         rewind.Trace.load(forked)
+
+
+def test_fork_rejects_non_positional_matcher_without_serve_prefix(trace_path):
+    """The Matcher protocol note: a custom matcher declaring positional=False
+    must provide serve_prefix() to be forkable. fork() fails at entry with the
+    contract spelled out -- not mid-run with a bare AssertionError."""
+
+    class CursorlessMatcher:
+        positional = False
+
+        def match(self, cursor, kind, name, fp, request, trace):
+            raise AssertionError("never reached: fork() must reject earlier")
+
+    backend = Backend(rewind.ScriptedLLM(["FINAL:done"]))
+    agent = make_agent(backend)
+    with rewind.record(trace_path):
+        agent("t")
+
+    with pytest.raises(TypeError, match="serve_prefix"):
+        with rewind.fork(trace_path, at=1, match=CursorlessMatcher()):
+            agent("t")

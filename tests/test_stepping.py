@@ -69,3 +69,40 @@ def test_break_at_valid_but_unreached_step_never_fires(trace_path, monkeypatch):
         warnings.simplefilter("ignore")
         with rewind.replay(trace_path, break_at=4):
             call_llm(prompt="task")  # serves step 0 only
+
+
+def test_on_step_runs_outside_session_lock(trace_path):
+    """Regression: on_step (and break_at's debugger pause, which shares the
+    delivery path) must not hold the session lock -- a slow callback or an
+    hour-long debugger pause would otherwise freeze every other thread's
+    calls mid-replay. Probed from another thread, which can never re-enter
+    an RLock held here."""
+    import threading
+
+    _record(trace_path)
+    backend = Backend(NeverCalled())
+    agent = make_agent(backend)
+
+    probe_results = []
+
+    def on_step(ev):
+        s = rewind.current_session()
+        got = {}
+
+        def probe():
+            acquired = s._lock.acquire(blocking=False)
+            got["acquired"] = acquired
+            if acquired:
+                s._lock.release()
+
+        th = threading.Thread(target=probe)
+        th.start()
+        th.join()
+        probe_results.append(got["acquired"])
+
+    with rewind.replay(trace_path, on_step=on_step):
+        agent("task")
+
+    assert probe_results and all(probe_results), (
+        "session lock was held during on_step"
+    )

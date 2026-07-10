@@ -12,7 +12,7 @@ from __future__ import annotations
 import difflib
 import importlib
 import json
-from typing import Any
+from typing import Any, cast
 
 
 class RewindError(Exception):
@@ -48,9 +48,52 @@ class ReplayedError(RewindError):
         super().__init__(f"[replayed from step {step}] {original_type}: {message}")
 
 
+class _ReplayedResponseShim:
+    """The slice of an HTTP response that error-recovery code commonly reads
+    off a provider exception: ``e.response.status_code``, ``e.response.headers``
+    (retry-after backoff logic), and the error body via ``.text`` / ``.json()``.
+
+    Synthesized from the scalars ``Session._error_dict`` recorded; the live
+    httpx response cannot be reconstructed offline. ``status_code`` falls back
+    to 0 when the recording carried none. Anything beyond this surface raises
+    an AttributeError that names rewind, so recovery code touching an exotic
+    attribute fails with a diagnosis instead of a mystery."""
+
+    def __init__(
+        self, status_code: Any = None, headers: Any = None, body: Any = None
+    ) -> None:
+        self.status_code: int = status_code if isinstance(status_code, int) else 0
+        self.headers: dict[str, str] = dict(headers) if isinstance(headers, dict) else {}
+        self._body = body
+
+    @property
+    def text(self) -> str:
+        if isinstance(self._body, str):
+            return self._body
+        if self._body is None:
+            return ""
+        return json.dumps(self._body, default=repr)
+
+    def json(self) -> Any:
+        if isinstance(self._body, str):
+            return json.loads(self._body)  # may raise, like the real response
+        return self._body
+
+    def __repr__(self) -> str:
+        return f"<ReplayedResponseShim status_code={self.status_code}>"
+
+    def __getattr__(self, item: str) -> Any:
+        raise AttributeError(
+            f"replayed response shim has no attribute {item!r}. This error was "
+            f"replayed by rewind from a recorded trace: only status_code, "
+            f"headers, and the error body (.text / .json()) were recorded -- "
+            f"the live HTTP response cannot be reconstructed offline."
+        )
+
+
 # Synthetic (original-class + ReplayedError) subclasses, cached per base class so
 # repeated replays of the same error type don't rebuild the class each time.
-_SYNTHETIC_CACHE: dict[type, type] = {}
+_SYNTHETIC_CACHE: dict[type, type[ReplayedError]] = {}
 
 
 def _resolve_exception_type(module: str, qualname: str) -> type | None:
@@ -75,7 +118,7 @@ def _resolve_exception_type(module: str, qualname: str) -> type | None:
     return None
 
 
-def _synthetic_class(base: type) -> type | None:
+def _synthetic_class(base: type) -> "type[ReplayedError] | None":
     """A subclass of both `base` and ReplayedError, or None if the pair can't be
     combined (metaclass/layout conflict). Overrides __str__ so the instance
     prints the original message regardless of a custom base __str__ that might
@@ -84,14 +127,19 @@ def _synthetic_class(base: type) -> type | None:
     if cached is not None:
         return cached
     try:
-        cls = type(
-            f"Replayed_{base.__name__}",
-            (base, ReplayedError),
-            {
-                "__rewind_replayed__": True,
-                "__str__": lambda self: self.original_message,
-                "__module__": ReplayedError.__module__,
-            },
+        # The dynamic type() call returns plain `type` to the checker; the
+        # bases make it a ReplayedError subclass by construction.
+        cls = cast(
+            "type[ReplayedError]",
+            type(
+                f"Replayed_{base.__name__}",
+                (base, ReplayedError),
+                {
+                    "__rewind_replayed__": True,
+                    "__str__": lambda self: self.original_message,
+                    "__module__": ReplayedError.__module__,
+                },
+            ),
         )
     except Exception:
         return None
@@ -123,11 +171,26 @@ def make_replayed_error(error: dict[str, Any], step: int) -> ReplayedError:
                 attrs = error.get("attrs")
                 if isinstance(attrs, dict):
                     for k, v in attrs.items():
+                        if k == "response":
+                            continue             # reconstructed as a shim below
                         try:
                             setattr(exc, k, v)
                         except Exception:
                             pass                 # read-only/property attr; skip
-                return exc  # type: ignore[no-any-return]
+                    rinfo = attrs.get("response")
+                    if isinstance(rinfo, dict):
+                        try:
+                            shim = _ReplayedResponseShim(
+                                status_code=rinfo.get(
+                                    "status_code", attrs.get("status_code")
+                                ),
+                                headers=rinfo.get("headers"),
+                                body=attrs.get("body"),
+                            )
+                            setattr(exc, "response", shim)
+                        except Exception:
+                            pass                 # read-only .response; skip
+                return exc
             except Exception:
                 pass                             # fall through to plain ReplayedError
     return ReplayedError(original_type, message, step)

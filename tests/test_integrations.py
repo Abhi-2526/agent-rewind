@@ -9,6 +9,7 @@ import types
 import pytest
 
 import rewind
+from conftest import shadow_module
 from rewind.integrations import auto_patch, patch_litellm, patch_openai, patched
 
 _CHUNKS = [
@@ -78,7 +79,7 @@ def fake_openai(monkeypatch):
     resources_mod = types.ModuleType("openai.resources")
     resources_mod.chat = chat_mod
     mod.resources = resources_mod
-    monkeypatch.setitem(sys.modules, "openai", mod)
+    shadow_module(monkeypatch, "openai", mod)
     return mod
 
 
@@ -107,7 +108,7 @@ def fake_litellm(monkeypatch):
     mod.completion = completion
     mod.acompletion = acompletion
     mod._state = state
-    monkeypatch.setitem(sys.modules, "litellm", mod)
+    shadow_module(monkeypatch, "litellm", mod)
     return mod
 
 

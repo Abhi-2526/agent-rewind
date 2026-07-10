@@ -207,7 +207,12 @@ with rewind.replay("run.rewind", match=rewind.FuzzyMatcher(threshold=0.8, window
 
 (`StrictMatcher`, `OrderedMatcher`, and `ParallelMatcher` are exported too,
 and anything implementing the `Matcher` protocol works — the strategy layer
-is deliberately pluggable.) Similarity is a pluggable backend
+is deliberately pluggable. One extra contract for `fork()`: a custom matcher
+that declares `positional = False` must also provide
+`serve_prefix(cursor, kind, name, fp, request, trace, limit)` returning the
+recorded event to serve or `None` to go live — non-positional matching has no
+cursor to compare against the fork boundary; see `FuzzyMatcher`/
+`ParallelMatcher` for reference implementations.) Similarity is a pluggable backend
 (`rewind.set_similarity(fn)`); the default is a zero-dependency lexical
 scorer. For semantic matching — paraphrased prompts that share meaning but
 not words — install the extra and switch backends in one line:
@@ -242,9 +247,11 @@ can be plain values (returned), Exceptions (raised — simulate provider
 failures), or callables (called with the request); the double tracks
 `.calls` and `.remaining`, and raises `ScriptExhausted` past the end.
 
-For CI, `replay(path, require_full_consumption=True)` turns "the run ended
-earlier than the recording" from an `UnconsumedEventsWarning` into a hard
-failure — the replayed agent must consume the whole trace to pass.
+For CI, `replay(path, require_full_consumption=True)` turns leftover recorded
+events from an `UnconsumedEventsWarning` into a hard failure — every recorded
+event must actually be **served** to the agent for the run to pass. That
+covers both a run that ended earlier than the recording and a `match="fuzzy"`
+replay that skipped past events without serving them.
 
 ## Breakpoints: stop the agent mid-flight
 
@@ -278,6 +285,10 @@ marked tests live and (re-)records their golden traces — the cassette
 workflow with one flag. Relative paths resolve next to the test file, and
 the marker takes a matching strategy:
 `@pytest.mark.rewind_trace("traces/flight.rewind", match="fuzzy")`.
+It also forwards `normalize=` (drop volatile fields — timestamps, uuids —
+from each call's replay identity, applied at record and replay alike) and
+`redact=` (scrub the recorded golden before it touches disk), mirroring
+`rewind.record()`/`replay()`.
 
 ## LLM / tools / memory: what gets captured
 
@@ -419,11 +430,13 @@ passthrough when no session is active.
 |---|---|
 | `RewindError` | base class for all rewind errors |
 | `DivergenceError` | replay can't match an incoming call; carries `.step`, `.reason`, `.expected`, `.got` plus a unified diff and a fix hint |
-| `ReplayedError` | replay re-raises an error that occurred at record time (`.original_type`, `.original_message`, `.step`). When the original exception class resolves, the raised instance also subclasses it (and carries scalar attrs like `.status_code`), so an agent's `except ProviderError: retry()` recovery reproduces on replay |
+| `ReplayedError` | replay re-raises an error that occurred at record time (`.original_type`, `.original_message`, `.step`). When the original exception class resolves, the raised instance also subclasses it (and carries scalar attrs like `.status_code`), so an agent's `except ProviderError: retry()` recovery reproduces on replay — including errors raised mid-stream, which replay after the same chunks the agent originally consumed |
 | `TraceFormatError` | missing, corrupt, empty, or newer-format trace file |
 | `ScriptExhausted` | a `ScriptedLLM` ran out of scripted responses |
 | `LiveCallDuringReplay` | a `NeverCalled` double was reached during replay |
 | `LossySerializationWarning` | a value was recorded as its `repr` (emitted at record time) |
+| `ReviveFallbackWarning` | replay served a raw dict because the recorded payload couldn't be revived into its SDK type (SDK missing at replay time, or its internals changed); fires once per payload type |
+| `PatchGapWarning` | `patch_*()` could not hook an SDK surface it expected (the installed SDK's layout moved), or detected at patch time that replay revival would degrade; fires once per gap |
 | `FuzzyMatchWarning` | fuzzy replay served an approximate or out-of-position match |
 | `ReplayDriftWarning` | `match="ordered"` served a response for a drifted request |
 | `UnconsumedEventsWarning` | replay ended with recorded events left unconsumed |
@@ -458,20 +471,47 @@ passthrough when no session is active.
   *returns* a set replays as a sorted list.
 - Secrets: pass `redact=` to `record()`; redaction runs before anything
   touches disk.
-- Concurrency: the session lock is held only to reserve a call's seq and
-  append its finished event — never across the live call itself — so
-  concurrent calls (async tasks or threads) really overlap and a slow
-  synchronous call can't stall the event loop. Events land in completion
-  order carrying call-start seqs and are re-sorted by seq on load; replaying
-  concurrent calls deterministically is what `match="parallel"` is for. The
-  active session propagates via a `ContextVar` (asyncio-native); raw threads
-  must copy the context in (see the async section).
+- Concurrency: the session lock covers only the stateful core — the replay
+  match decision, reserving a call's seq, and appending its finished event.
+  Request canonicalization (including your `redact=` callable) runs before
+  it, and the live call plus replay delivery (`on_step`, a `break_at`
+  debugger pause, raising a replayed error) run after it — so concurrent
+  calls (async tasks or threads) really overlap, a slow synchronous call
+  can't stall the event loop, and sitting at a breakpoint doesn't freeze
+  other threads' calls. Events land in completion order carrying call-start
+  seqs and are re-sorted by seq on load; replaying concurrent calls
+  deterministically is what `match="parallel"` is for. The active session
+  propagates via a `ContextVar` (asyncio-native); raw threads must copy the
+  context in (see the async section).
 - Redaction and identity: the redactor runs on the stored request/response
   *and* on recorded error dicts, but a call's replay identity (fingerprint)
   is taken over the un-redacted request — so scrubbing a payload never makes
   a trace fail to replay. Pass `redact=` to `fork()`/`replay()` too and it
   scrubs the live events they record for a fork's suffix (or any live tail),
   so a forked run's fresh calls are redacted the same as the recorded prefix.
+
+## Compatibility
+
+Auto-patching necessarily hooks SDK internals — class methods, the
+instance-attribute `create` the openai streaming wrapper sets, and the SDKs'
+private lenient parsers (`openai._models.construct_type` /
+`anthropic._models.construct_type`, used to revive recorded payloads exactly
+the way the SDK parses wire responses). Those internals are not stable public
+API, so rewind is explicit about what happens when they move:
+
+- **Tested against**: openai 1.40 → 2.45, anthropic 0.18 → 0.116,
+  litellm 1.91, mcp 1.28 (the suite runs the real SDKs over in-process mock
+  transports; a scheduled `sdk-canary` CI job re-runs it against the *latest*
+  SDK releases to catch upstream movement early).
+- **If a layout moves**, nothing fails silently: `patch_*()` emits a
+  `PatchGapWarning` at patch time naming each surface it could not hook (and
+  a revival canary warns if `construct_type` is gone); any call through an
+  unhooked path additionally warns at call time; failed revival serves the
+  recorded dict with a `ReviveFallbackWarning` instead of a mystery crash.
+- Old SDKs degrade quietly by design: a namespace that predates a feature
+  (e.g. anthropic's beta Messages, the Responses API) is skipped without
+  noise — warnings are reserved for layouts that *should* be there and
+  aren't.
 
 ## Known limitations
 
@@ -514,6 +554,24 @@ Honest edges for a v0.5 alpha — none silent:
   recorded (that would bloat the trace quadratically). Iterating a *replayed*
   stream yields the raw events; `text_stream`, `get_final_message()`, and
   `get_final_text()` replay exactly — prefer them for offline replay.
+- **A replayed error reconstructs a bounded surface, not the live exception.**
+  `except ProviderError:` catches it, and it carries the recorded scalars
+  (`status_code`, `code`, `param`, `request_id`, structured `body`) plus a
+  synthetic `e.response` shim exposing `status_code`, `headers` (so
+  retry-after backoff logic reproduces), and the error body via
+  `.text`/`.json()`. Anything richer — `e.response.request`, a live
+  connection, provider-specific lazy properties — was never recordable and
+  raises an `AttributeError` that says so, naming rewind. Loud, never wrong
+  data.
+- **Traces live fully in memory.** `Trace.load` materializes every event, and
+  a recording session keeps its events in RAM as well (each is also flushed
+  to disk immediately — crash safety is unaffected). Step *count* is not the
+  ceiling: 5,000 text events (~22 MB) load in ~0.1 s and strict-replay in
+  ~0.25 s (pinned by `tests/test_scale.py`). Payload *bytes* are: runs that
+  embed base64 images/audio in requests multiply trace size by the media
+  size, and memory scales with it. For such runs today, `redact=` can drop
+  or truncate the heavy fields you don't need replayed. Indexed/lazy loading
+  and opt-in compression are roadmapped behind the existing versioned header.
 - **A redactor must not RETURN rewind's internal marker sentinels.** If a
   `redact=` function returns a dict whose sole key is `__bytes_utf8__`,
   `__bytes_hex__`, or `__rewind_literal__`, that value is revived to `bytes` on
@@ -532,7 +590,9 @@ OpenAI (chat.completions + Responses API, incl. `.parse`/`.stream`/`with_raw_res
 Anthropic, litellm, and
 MCP (sync + async + streaming), mid-flight breakpoints (`break_at`/`on_step`),
 optional embedding similarity (`agent-rewind[embeddings]`).
-Roadmap: `patch_gemini()`, per-run cost budgets, HTML trace export.
+Roadmap: `patch_gemini()` (now a ~30-line surface descriptor), indexed/lazy
+trace loading + opt-in gzip for multimodal-scale runs (behind the versioned
+header), per-run cost budgets, HTML trace export.
 
 ## License
 

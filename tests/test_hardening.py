@@ -631,7 +631,12 @@ def test_stream_mid_error_records_chunks_and_replays_them(tmp_path):
     """A stream that yields 2 chunks then raises must record those 2 chunks AND
     the error, and replay must re-yield them then raise -- not drop the chunks
     and raise immediately (which diverged from what the agent actually saw)."""
-    from rewind.integrations import RecordingStream, ReplayStream, _stream_error
+    from rewind.integrations import (
+        RecordingStream,
+        ReplayStream,
+        _stream_error,
+        _stream_step,
+    )
     from rewind.session import stream_intercept
     from rewind.trace import STREAM_ERROR_KEY, STREAM_KEY
 
@@ -661,11 +666,20 @@ def test_stream_mid_error_records_chunks_and_replays_them(tmp_path):
     with rewind.replay(path):
         tag, payload = stream_intercept("llm", "prov.stream", {"m": "x"})
         assert tag == "replay"
-        rs = ReplayStream(payload[STREAM_KEY], error=_stream_error(payload))
-        with pytest.raises(rewind.ReplayedError, match="boom-mid-stream"):
+        rs = ReplayStream(
+            payload[STREAM_KEY],
+            error=_stream_error(payload),
+            step=_stream_step(payload),
+        )
+        # The replayed error must be catchable AS the original class (so agent
+        # recovery around stream iteration reproduces), still a ReplayedError,
+        # and carry the real step -- not -1.
+        with pytest.raises(RuntimeError, match="boom-mid-stream") as ei:
             for c in rs:
                 rseen.append(c)
     assert rseen == ["c1", "c2"]
+    assert isinstance(ei.value, rewind.ReplayedError)
+    assert ei.value.step == 0
 
 
 def test_stream_create_time_error_still_raises_at_open(tmp_path):
@@ -1258,3 +1272,187 @@ def test_pytest_plugin_param_id_encoding_is_injective():
     for e in encoded:  # no path separators survive
         assert "/" not in e and "\\" not in e, e
     assert _safe_param_id("us-east-1") == "us-east-1"  # common ids stay readable
+
+
+# -- revival degrade must be loud (once), never a silent dict ----------------
+
+
+def test_revive_fallback_to_dict_warns_once():
+    """When replay can't rebuild a recorded payload into its SDK type (SDK
+    missing, or its internals moved), the dict fallback must WARN naming
+    rewind -- once per label, so a broken chunk reviver doesn't warn per
+    chunk -- instead of letting the framework crash on a mystery dict."""
+    import rewind.integrations as integrations
+
+    integrations._REVIVE_FALLBACK_WARNED.discard("mcp NoSuchTypeXYZ")
+    with pytest.warns(rewind.ReviveFallbackWarning, match="NoSuchTypeXYZ"):
+        out = integrations._revive_mcp("NoSuchTypeXYZ", {"a": 1})
+    assert out == {"a": 1}, "fallback must still hand back the recorded data"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # a second warning would raise here
+        assert integrations._revive_mcp("NoSuchTypeXYZ", {"a": 1}) == {"a": 1}
+
+
+def test_revive_success_does_not_warn():
+    """A successful revival (or non-dict passthrough) must stay silent."""
+    import sys
+
+    import rewind.integrations as integrations
+
+    # Importing the REAL openai here would prime sys.modules and leak real
+    # types into later tests that install fake openai modules (they expect
+    # dict-fallback revival). Import inside a snapshot and evict what we added.
+    modules_before = set(sys.modules)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", rewind.ReviveFallbackWarning)
+            integrations._revive_mcp("CallToolResult", "not-a-dict")  # passthrough
+            pytest.importorskip("openai")
+            from openai.types.chat import ChatCompletion
+
+            out = integrations._construct_openai(
+                ChatCompletion,
+                {"id": "c1", "object": "chat.completion", "created": 0,
+                 "model": "gpt-4o", "choices": []},
+            )
+        assert not isinstance(out, dict), "lenient construct_type should succeed"
+    finally:
+        for name in set(sys.modules) - modules_before:
+            if name == "openai" or name.startswith("openai."):
+                sys.modules.pop(name, None)
+
+
+def test_lossy_dict_key_warns_at_record_time():
+    """A dict KEY that degrades to its repr is the same fidelity loss as a
+    value that does -- it must warn at record time, not silently stringify."""
+
+    class Odd:
+        pass
+
+    with pytest.warns(rewind.LossySerializationWarning):
+        out = to_jsonable({Odd(): "v"})
+    (only_key,) = out.keys()
+    assert "Odd" in only_key
+
+    # Keys that canonicalize losslessly stay silent: ints and frozensets have
+    # exact canonical forms (str digits / sorted-list JSON).
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", rewind.LossySerializationWarning)
+        to_jsonable({1: "a"})
+        to_jsonable({frozenset({"x", "y"}): "b"})
+
+
+def test_install_patch_is_thread_safe():
+    """Two threads patching the same target concurrently must not both capture
+    'the original' -- the loser would capture the winner's wrapper, double-wrap,
+    and leak interception after the last unpatch. The wrapper must be built
+    exactly once and the true original restored at refcount zero."""
+    import threading
+
+    from rewind.integrations import _install_patch
+
+    class Target:
+        @staticmethod
+        def fn():
+            return "original"
+
+    original = Target.fn
+    builds = []
+    undos = []
+    undos_lock = threading.Lock()
+    start = threading.Barrier(8)
+
+    def build_wrapper(orig):
+        builds.append(orig)
+
+        def wrapper():
+            return f"wrapped({orig()})"
+
+        return wrapper
+
+    def patch_once():
+        start.wait()
+        undo = _install_patch(Target, "fn", build_wrapper)
+        with undos_lock:
+            undos.append(undo)
+
+    threads = [threading.Thread(target=patch_once) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(builds) == 1, f"wrapper built {len(builds)} times"
+    assert builds[0] is original, "a wrapper was captured as 'the original'"
+    assert Target.fn() == "wrapped(original)"
+
+    for undo in undos:
+        undo()
+    assert Target.fn is original, "original not restored after last unpatch"
+
+
+# -- patch-time SDK self-checks -----------------------------------------------
+
+
+def test_missing_surface_warns_patch_gap_once():
+    """A namespace that imported fine but lacks an expected class/method must
+    warn AT PATCH TIME (once per gap) -- a moved SDK is discovered before a
+    run, not silently mid-run."""
+    from rewind.integrations import (
+        _PATCH_GAP_WARNED,
+        _install_surface,
+        _Surface,
+    )
+
+    surface = _Surface(event_name="fake.gap.create", revive=lambda d, kw: d)
+    _PATCH_GAP_WARNED.discard("fake.gap.create:create:sync")
+
+    undos: list = []
+    with pytest.warns(rewind.PatchGapWarning, match="fake gap surface"):
+        _install_surface(undos, None, "create", surface, is_async=False,
+                         gap="fake gap surface")
+    assert undos == []  # nothing installed
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # a second warning would raise
+        _install_surface(undos, None, "create", surface, is_async=False,
+                         gap="fake gap surface")
+
+
+def test_missing_surface_without_gap_label_stays_silent():
+    """gap=None marks expected old-SDK absences: no warning, no install."""
+    from rewind.integrations import _install_surface, _Surface
+
+    surface = _Surface(event_name="fake.old.create", revive=lambda d, kw: d)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", rewind.PatchGapWarning)
+        _install_surface([], None, "create", surface, is_async=False)
+
+
+def test_revival_canary_warns_when_construct_type_missing():
+    from rewind.integrations import _PATCH_GAP_WARNED, _check_revival_canary
+
+    _PATCH_GAP_WARNED.discard("fakeprov:construct_type")
+    with pytest.warns(rewind.PatchGapWarning, match="construct_type"):
+        _check_revival_canary("fakeprov", "no.such.models.module")
+
+
+def test_intact_sdk_patches_without_gap_warnings():
+    """The installed (real) SDKs must produce zero PatchGapWarnings -- the
+    self-check exists for MOVED layouts, not for supported versions."""
+    import sys
+
+    modules_before = set(sys.modules)
+    try:
+        pytest.importorskip("openai")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", rewind.PatchGapWarning)
+            unpatch = rewind.patch_openai()
+            unpatch()
+            unpatch2 = rewind.patch_anthropic()
+            unpatch2()
+    finally:
+        for name in set(sys.modules) - modules_before:
+            if name.split(".")[0] in ("openai", "anthropic"):
+                sys.modules.pop(name, None)

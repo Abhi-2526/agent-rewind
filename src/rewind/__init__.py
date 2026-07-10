@@ -27,6 +27,8 @@ from .accounting import (
 )
 from .decorators import llm, memory, tool
 from .integrations import (
+    PatchGapWarning,
+    ReviveFallbackWarning,
     auto_patch,
     patch_anthropic,
     patch_litellm,
@@ -111,6 +113,8 @@ __all__ = [
     "ScriptExhausted",
     "LiveCallDuringReplay",
     "LossySerializationWarning",
+    "PatchGapWarning",
+    "ReviveFallbackWarning",
     "ReplayDriftWarning",
     "ThreadlessCallWarning",
     "UnconsumedEventsWarning",

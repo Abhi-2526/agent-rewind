@@ -370,3 +370,120 @@ def test_price_override_with_provider_prefix_is_applied():
     # a bare (already-normalized) key still works
     acct2 = account(tr, prices={"gpt-4o": ModelPrice(input=99.0, output=99.0)})
     assert acct2.total_cost == pytest.approx(99.0)
+
+
+# -- Responses-API streamed traces (what the OpenAI Agents SDK records) -------
+
+
+def _responses_stream_resp(model: str, inp: int, out: int) -> dict:
+    """A recorded openai.responses.create stream=True response body, shaped
+    exactly as the recorder stores it: delta events plus the terminal
+    response.completed event that NESTS the full Response (usage/model live at
+    chunk["response"], never top-level)."""
+    return {
+        STREAM_KEY: [
+            {"type": "response.created",
+             "response": {"id": "r1", "model": model, "status": "in_progress"},
+             "sequence_number": 0},
+            {"type": "response.output_text.delta", "delta": "hi",
+             "sequence_number": 1},
+            {"type": "response.completed", "sequence_number": 2,
+             "response": {
+                 "id": "r1", "model": model, "status": "completed",
+                 "usage": {
+                     "input_tokens": inp,
+                     "input_tokens_details": {"cached_tokens": 0},
+                     "output_tokens": out,
+                     "output_tokens_details": {"reasoning_tokens": 0},
+                     "total_tokens": inp + out,
+                 },
+             }},
+        ]
+    }
+
+
+def test_responses_api_stream_usage_extracted():
+    """Usage recorded inside a response.completed chunk must be counted, not
+    reported as 'no recorded usage' (the trace demonstrably carries it)."""
+    tr = _trace(
+        _llm(0, {"kwargs": {"model": "gpt-4o", "stream": True}},
+             _responses_stream_resp("gpt-4o-2024-08-06", 1200, 340)),
+    )
+    acct = account(tr)
+    m = acct.per_model[0]
+    assert m.model == "gpt-4o-2024-08-06"  # resolved from the nested Response
+    assert (m.input_tokens, m.output_tokens) == (1200, 340)
+    assert m.calls_without_usage == 0
+    assert acct.calls_without_usage == 0
+
+
+def test_responses_api_stream_model_resolved_without_request_model():
+    """Model resolution must work from the chunk's nested Response alone --
+    a foreign/redacted trace may carry no model kwarg in the request."""
+    tr = _trace(_llm(0, {"kwargs": {"stream": True}},
+                     _responses_stream_resp("gpt-4o", 8, 6)))
+    acct = account(tr)
+    assert acct.per_model[0].model == "gpt-4o"
+    assert (acct.per_model[0].input_tokens, acct.per_model[0].output_tokens) == (8, 6)
+
+
+def test_responses_api_stream_without_completed_event_is_unknown_usage():
+    """A truncated Responses stream (aborted before response.completed) has no
+    usage anywhere -- it must still be counted as calls_without_usage, never 0."""
+    tr = _trace(_llm(0, {"kwargs": {"model": "gpt-4o", "stream": True}}, {
+        STREAM_KEY: [
+            {"type": "response.output_text.delta", "delta": "hi",
+             "sequence_number": 1},
+        ],
+    }))
+    acct = account(tr)
+    assert acct.per_model[0].calls_without_usage == 1
+    assert acct.per_model[0].total_tokens == 0
+
+
+# -- price-table era coverage + prefix-boundary rule ---------------------------
+
+
+def test_prefix_never_captures_dotted_version_bump():
+    """`gpt-4.1` is its own family ($2/$8); silently billing it at the original
+    gpt-4 price ($30/$60) is a 15x error that `priced=True` hides. A digit-final
+    key must not capture a '.'-continued model."""
+    table = {"gpt-4": ModelPrice(30, 60), "gpt-4o": ModelPrice(2.5, 10)}
+    assert price_for("gpt-4.1", table) is None  # loud (unpriced), not wrong
+    # dated snapshots continue with '-' and must keep matching
+    assert price_for("gpt-4-0613", table) == ModelPrice(30, 60)
+    assert price_for("gpt-4o-2024-08-06", table) == ModelPrice(2.5, 10)
+    # non-digit-final keys are unaffected
+    t2 = {"gpt-3.5-turbo": ModelPrice(0.5, 1.5)}
+    assert price_for("gpt-3.5-turbo-0125", t2) == ModelPrice(0.5, 1.5)
+
+
+def test_post_2024_openai_families_have_own_prices():
+    """Regression for silent mispricing: these must resolve to their OWN keys,
+    not a shorter-prefix neighbour's."""
+    assert price_for("gpt-4.1", DEFAULT_PRICES) == DEFAULT_PRICES["gpt-4.1"]
+    assert price_for("gpt-4.1-mini-2025-04-14", DEFAULT_PRICES) == \
+        DEFAULT_PRICES["gpt-4.1-mini"]
+    assert price_for("o1-pro", DEFAULT_PRICES) == DEFAULT_PRICES["o1-pro"]
+    assert price_for("o1-pro", DEFAULT_PRICES) != DEFAULT_PRICES["o1"]
+    assert price_for("o3-2025-04-16", DEFAULT_PRICES) == DEFAULT_PRICES["o3"]
+    assert price_for("o4-mini", DEFAULT_PRICES) == DEFAULT_PRICES["o4-mini"]
+    assert price_for("gpt-5-mini", DEFAULT_PRICES) == DEFAULT_PRICES["gpt-5-mini"]
+    assert price_for("gpt-4.5-preview", DEFAULT_PRICES) == DEFAULT_PRICES["gpt-4.5"]
+    assert price_for("claude-opus-4-1-20250805", DEFAULT_PRICES) == \
+        DEFAULT_PRICES["claude-opus-4-1"]
+    # the 4-5..4-8 keys (longer) still beat the bare claude-opus-4 key
+    assert price_for("claude-opus-4-8", DEFAULT_PRICES) == \
+        DEFAULT_PRICES["claude-opus-4-8"]
+
+
+def test_gpt41_no_longer_silently_billed_as_gpt4():
+    """End-to-end flip of review probe B: 1M in + 1M out on gpt-4.1 is $10,
+    not $90 (the original-gpt-4 price it used to silently inherit)."""
+    tr = _trace(_llm(0, {"kwargs": {"model": "gpt-4.1"}}, {
+        "model": "gpt-4.1",
+        "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000},
+    }))
+    acct = account(tr)
+    assert acct.per_model[0].priced is True
+    assert acct.total_cost == pytest.approx(10.0)

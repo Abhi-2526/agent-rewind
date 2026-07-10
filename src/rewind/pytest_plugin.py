@@ -60,8 +60,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
-        "rewind_trace(path, match='strict'): replay this recorded trace during "
-        "the test, or record it live under --rewind-record",
+        "rewind_trace(path, match='strict', normalize=None, redact=None): "
+        "replay this recorded trace during the test, or record it live under "
+        "--rewind-record. `normalize` drops volatile fields (timestamps, "
+        "uuids) from each call's replay identity -- applied at record AND "
+        "replay, like passing the same fn to rewind.record()/replay(); "
+        "`redact` scrubs recorded payloads before they touch disk.",
     )
 
 
@@ -113,6 +117,12 @@ def rewind_session(request: pytest.FixtureRequest) -> Iterator[Session]:
     if not path.is_absolute():
         path = Path(request.node.path).parent / path
 
+    # Marker kwargs mirror record()/replay(): the SAME normalize fn must run on
+    # both sides (it defines each call's replay identity); redact scrubs what
+    # is stored (recording, and any live events a future fork-style run adds).
+    normalize = marker.kwargs.get("normalize")
+    redact = marker.kwargs.get("redact")
+
     if request.config.getoption("--rewind-record"):
         # Record into a sibling temp file and promote it atomically only if the
         # test PASSED: a failed re-record must not clobber a good golden. (A
@@ -120,7 +130,10 @@ def rewind_session(request: pytest.FixtureRequest) -> Iterator[Session]:
         # outcome is read from the makereport hook above, not control flow.)
         tmp = path.with_name(path.name + ".recording")
         try:
-            with record(tmp, meta={"pytest": request.node.nodeid}) as session:
+            with record(
+                tmp, meta={"pytest": request.node.nodeid},
+                redact=redact, normalize=normalize,
+            ) as session:
                 yield session
         finally:
             passed = getattr(request.node, "_rewind_call_passed", False)
@@ -137,7 +150,10 @@ def rewind_session(request: pytest.FixtureRequest) -> Iterator[Session]:
         # not throw the test's exception back into this fixture generator, so
         # replay()'s own body_failed guard can't see the failure and would warn
         # about the (entirely expected) short read on top of the real error.
-        cm = replay(path, match=marker.kwargs.get("match", "strict"))
+        cm = replay(
+            path, match=marker.kwargs.get("match", "strict"),
+            redact=redact, normalize=normalize,
+        )
         session = cm.__enter__()
         try:
             yield session

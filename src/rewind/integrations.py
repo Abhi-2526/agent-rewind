@@ -23,15 +23,18 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import inspect
 import json
+import threading
 import warnings
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Iterator
 
-from .errors import DivergenceError, ReplayedError
+from .errors import DivergenceError, make_replayed_error
 from .session import (
     StreamRecorder,
+    _provider_depth,
     current_session,
     stream_intercept,
 )
@@ -39,6 +42,7 @@ from .session import intercept as _intercept
 from .session import intercept_async as _intercept_async
 from .trace import STREAM_ERROR_KEY as _STREAM_ERROR_KEY
 from .trace import STREAM_KEY as _STREAM_KEY
+from .trace import STREAM_STEP_KEY as _STREAM_STEP_KEY
 from .trace import LossySerializationWarning
 
 
@@ -58,14 +62,62 @@ async def intercept_async(
 
 _PATCHED_ATTR = "__rewind_patched__"
 
+
+class PatchGapWarning(UserWarning):
+    """patch_*() could not hook an SDK surface it expected, or detected at
+    patch time that replay revival would degrade.
+
+    rewind necessarily reaches into SDK internals (class methods, the
+    instance-attribute `create` the streaming wrapper sets, private
+    `construct_type` parsers). Those move between SDK releases. Every affected
+    call site already degrades LOUDLY when they do (pass-through warnings,
+    ReviveFallbackWarning) -- this warning surfaces the same information at
+    `patch_*()` time, so a moved SDK is discovered before a run, not during
+    one. Fires once per gap per process."""
+
+
+_PATCH_GAP_WARNED: set[str] = set()
+
+
+def _warn_patch_gap(label: str, detail: str) -> None:
+    if label in _PATCH_GAP_WARNED:
+        return
+    _PATCH_GAP_WARNED.add(label)
+    warnings.warn(f"rewind: {detail}", PatchGapWarning, stacklevel=4)
+
+
+def _check_revival_canary(provider: str, models_module: str) -> None:
+    """Warn at PATCH time when the SDK's lenient parser -- which replay revival
+    depends on -- is unimportable, instead of surprising the user with dict
+    responses (ReviveFallbackWarning) at first replay."""
+    import importlib
+
+    try:
+        mod = importlib.import_module(models_module)
+        ok = callable(getattr(mod, "construct_type", None))
+    except Exception:
+        ok = False
+    if not ok:
+        _warn_patch_gap(
+            f"{provider}:construct_type",
+            f"{models_module}.construct_type is unavailable in the installed "
+            f"{provider} SDK; recording works, but replayed responses will "
+            f"degrade to plain dicts (a ReviveFallbackWarning will fire). "
+            f"The SDK's internals moved -- check for a newer rewind release.",
+        )
+
 # Overlapping consumers (two libraries, or a framework and a test) may each
 # call patch_openai()/patch_litellm() around a shared target. Track a refcount
 # per (target, attribute) so the ORIGINAL is restored only when the LAST
 # consumer unpatches -- otherwise the first unpatch() would rip interception
 # out from under everyone still recording/replaying. Keyed by id(target); the
 # target object is held alive in the state dict while patched, so the id stays
-# valid for the lifetime of the entry.
+# valid for the lifetime of the entry. All bookkeeping happens under
+# _PATCH_LOCK: two threads patching the same target concurrently must not both
+# capture "the original" (the second would capture the first's wrapper,
+# double-wrapping and leaking it after unpatch).
 _PATCH_REFCOUNTS: dict[tuple[int, str], dict[str, Any]] = {}
+_PATCH_LOCK = threading.Lock()
 
 
 def _install_patch(
@@ -79,36 +131,39 @@ def _install_patch(
     built exactly once). The returned uninstaller decrements the count and
     restores the original only at zero; calling one uninstaller more than once
     is a safe no-op, so it never double-decrements on behalf of its consumer.
+    Thread-safe: install and uninstall serialize on a module lock.
     """
     key = (id(target), attr)
-    state = _PATCH_REFCOUNTS.get(key)
-    if state is None:
-        original = getattr(target, attr)
-        wrapper = build_wrapper(original)
-        setattr(wrapper, _PATCHED_ATTR, True)
-        setattr(target, attr, wrapper)
-        state = _PATCH_REFCOUNTS[key] = {
-            "count": 0,
-            "original": original,
-            "target": target,
-            "attr": attr,
-        }
-    state["count"] += 1
+    with _PATCH_LOCK:
+        state = _PATCH_REFCOUNTS.get(key)
+        if state is None:
+            original = getattr(target, attr)
+            wrapper = build_wrapper(original)
+            setattr(wrapper, _PATCHED_ATTR, True)
+            setattr(target, attr, wrapper)
+            state = _PATCH_REFCOUNTS[key] = {
+                "count": 0,
+                "original": original,
+                "target": target,
+                "attr": attr,
+            }
+        state["count"] += 1
 
     done = False
 
     def uninstall() -> None:
         nonlocal done
-        if done:  # this consumer already released its reference
-            return
-        done = True
-        st = _PATCH_REFCOUNTS.get(key)
-        if st is None:  # fully restored already (shouldn't happen while we hold a ref)
-            return
-        st["count"] -= 1
-        if st["count"] <= 0:
-            setattr(st["target"], st["attr"], st["original"])
-            _PATCH_REFCOUNTS.pop(key, None)
+        with _PATCH_LOCK:
+            if done:  # this consumer already released its reference
+                return
+            done = True
+            st = _PATCH_REFCOUNTS.get(key)
+            if st is None:  # fully restored already (shouldn't happen while we hold a ref)
+                return
+            st["count"] -= 1
+            if st["count"] <= 0:
+                setattr(st["target"], st["attr"], st["original"])
+                _PATCH_REFCOUNTS.pop(key, None)
 
     return uninstall
 
@@ -143,6 +198,17 @@ def _stream_error(payload: Any) -> dict[str, Any] | None:
         if isinstance(err, dict):
             return err
     return None
+
+
+def _stream_step(payload: Any) -> int:
+    """The recorded event's seq, tagged onto the served payload by
+    Session.handle_stream. -1 for payloads that never went through a session
+    (unit-constructed streams) -- the error still replays, just without a step."""
+    if isinstance(payload, dict):
+        step = payload.get(_STREAM_STEP_KEY)
+        if isinstance(step, int) and not isinstance(step, bool):
+            return step
+    return -1
 
 
 # -- stream stand-ins -------------------------------------------------------
@@ -189,9 +255,12 @@ class ReplayStream:
     own stream objects.
     """
 
-    def __init__(self, chunks: Iterable[Any], error: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, chunks: Iterable[Any], error: dict[str, Any] | None = None, step: int = -1
+    ) -> None:
         self._chunks = list(chunks)
         self._error = error
+        self._step = step
         self._i = 0
 
     def __iter__(self) -> "ReplayStream":
@@ -207,11 +276,13 @@ class ReplayStream:
             return c
         if self._error is not None:
             # The recorded stream raised mid-iteration; reproduce it here, after
-            # the same chunks the agent originally consumed. Raise once.
+            # the same chunks the agent originally consumed. Raise once, via
+            # make_replayed_error so the instance is catchable AS the original
+            # provider class -- an agent's `except APIError:` recovery around
+            # stream iteration must reproduce offline, exactly like non-stream
+            # errors served from Event.error.
             err, self._error = self._error, None
-            raise ReplayedError(
-                str(err.get("type", "Error")), str(err.get("message", "")), step=-1
-            )
+            raise make_replayed_error(err, self._step)
         raise StopIteration
 
     def __enter__(self) -> "ReplayStream":
@@ -231,9 +302,12 @@ class ReplayStream:
 class AsyncReplayStream:
     """Async twin of `ReplayStream`."""
 
-    def __init__(self, chunks: Iterable[Any], error: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, chunks: Iterable[Any], error: dict[str, Any] | None = None, step: int = -1
+    ) -> None:
         self._chunks = list(chunks)
         self._error = error
+        self._step = step
         self._i = 0
 
     def __aiter__(self) -> "AsyncReplayStream":
@@ -247,10 +321,9 @@ class AsyncReplayStream:
             self._i += 1
             return c
         if self._error is not None:
+            # See ReplayStream.__next__: raise once, catchable as the original.
             err, self._error = self._error, None
-            raise ReplayedError(
-                str(err.get("type", "Error")), str(err.get("message", "")), step=-1
-            )
+            raise make_replayed_error(err, self._step)
         raise StopAsyncIteration
 
     async def __aenter__(self) -> "AsyncReplayStream":
@@ -458,19 +531,16 @@ def _is_streaming_raw_request(kwargs: dict[str, Any]) -> bool:
     ) == "stream"
 
 
-# Set while a Responses `with_streaming_response.create` shim is driving the
-# underlying `responses.create` at record time: that inner call carries the
-# raw-stream header and would otherwise fire the "unsupported" warning even
-# though the OUTER shim is faithfully recording the stream. The flag suppresses
-# only the (now-spurious) warning; the pass-through behaviour is unchanged.
-_streaming_shim_active: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "rewind_streaming_shim_active", default=False
-)
-
-
 def _warn_streaming_raw_unsupported(event_name: str) -> None:
-    if _streaming_shim_active.get():
-        return  # the with_streaming_response shim is recording this stream
+    # A positive provider depth means an OUTER rewind layer owns this call --
+    # e.g. the Responses `with_streaming_response` shim driving the underlying
+    # `responses.create` at record time. That inner call carries the raw-stream
+    # header and would otherwise fire this warning even though the outer shim
+    # is faithfully recording the stream. Same signal `intercept()` and
+    # `stream_intercept()` use for nested provider calls: one mechanism, not a
+    # bespoke flag.
+    if _provider_depth.get() > 0:
+        return
     warnings.warn(
         f"rewind: {event_name} was called via `with_streaming_response` (raw SSE); "
         f"this path can't be recorded faithfully and is passed through to the live "
@@ -542,6 +612,43 @@ class RawResponseShim:
 # -- type revival -----------------------------------------------------------
 
 
+class ReviveFallbackWarning(UserWarning):
+    """Replay could not revive a recorded payload into its SDK type and served
+    the raw dict instead.
+
+    The trace is intact -- what changed is the type layer on top of it: the
+    provider SDK isn't installed at replay time, or the SDK internals revival
+    relies on moved. Framework code reading typed attributes off the response
+    (`resp.choices[0].message`) will fail against the dict; this warning names
+    rewind as the cause so that failure isn't a mystery."""
+
+
+# One warning per distinct label per process: chunk revivers run per-chunk and
+# a broken revival would otherwise warn thousands of times per stream.
+_REVIVE_FALLBACK_WARNED: set[str] = set()
+
+
+def _revive_fallback(label: str, data: Any) -> Any:
+    """Return `data` unchanged, warning ONCE per `label` that revival degraded
+    to the raw dict."""
+    if label not in _REVIVE_FALLBACK_WARNED:
+        _REVIVE_FALLBACK_WARNED.add(label)
+        warnings.warn(
+            f"rewind: could not revive a recorded {label} payload into its SDK "
+            f"type; serving the raw dict instead (SDK missing at replay time, "
+            f"or its internals changed). Code reading typed attributes off "
+            f"this response will fail -- install/pin the SDK this trace was "
+            f"recorded against for full-fidelity replay.",
+            ReviveFallbackWarning,
+            stacklevel=4,
+        )
+    return data
+
+
+def _type_label(provider: str, type_: Any) -> str:
+    return f"{provider} {getattr(type_, '__name__', None) or str(type_)}"
+
+
 def _construct_openai(type_: Any, data: Any) -> Any:
     """Build an openai SDK model from recorded JSON the SAME lenient way the SDK
     builds it from an HTTP body -- via `openai._models.construct_type`, which
@@ -566,7 +673,7 @@ def _construct_openai(type_: Any, data: Any) -> Any:
         try:
             return type_.model_validate(data)
         except Exception:
-            return data
+            return _revive_fallback(_type_label("openai", type_), data)
 
 
 def _revive_openai(openai_mod: Any, data: dict[str, Any]) -> Any:
@@ -576,7 +683,8 @@ def _revive_openai(openai_mod: Any, data: dict[str, Any]) -> Any:
 
         return _construct_openai(ChatCompletion, data)
     except Exception:
-        return data  # unknown SDK layout: hand back the JSON
+        # unknown SDK layout: hand back the JSON
+        return _revive_fallback("openai ChatCompletion", data)
 
 
 def _revive_openai_chunk(data: Any) -> Any:
@@ -587,7 +695,7 @@ def _revive_openai_chunk(data: Any) -> Any:
 
         return _construct_openai(ChatCompletionChunk, data)
     except Exception:
-        return data
+        return _revive_fallback("openai ChatCompletionChunk", data)
 
 
 def _revive_openai_parsed(data: dict[str, Any], kwargs: dict[str, Any]) -> Any:
@@ -622,7 +730,7 @@ def _revive_openai_parsed(data: dict[str, Any], kwargs: dict[str, Any]) -> Any:
 
             return _construct_openai(ParsedChatCompletion, data)
         except Exception:
-            return data
+            return _revive_fallback("openai ParsedChatCompletion", data)
 
 
 def _revive_openai_response(data: Any) -> Any:
@@ -637,7 +745,7 @@ def _revive_openai_response(data: Any) -> Any:
 
         return _construct_openai(Response, data)
     except Exception:
-        return data
+        return _revive_fallback("openai Response", data)
 
 
 def _revive_openai_response_chunk(data: Any) -> Any:
@@ -656,7 +764,7 @@ def _revive_openai_response_chunk(data: Any) -> Any:
 
         return _construct_openai(ResponseStreamEvent, data)
     except Exception:
-        return data
+        return _revive_fallback("openai ResponseStreamEvent", data)
 
 
 def _revive_openai_response_parsed(data: dict[str, Any], kwargs: dict[str, Any]) -> Any:
@@ -691,7 +799,7 @@ def _revive_litellm(litellm_mod: Any, data: dict[str, Any]) -> Any:
         try:
             return litellm_mod.ModelResponse(**data)
         except Exception:
-            return data
+            return _revive_fallback("litellm ModelResponse", data)
 
 
 def _revive_litellm_chunk(litellm_mod: Any, data: Any) -> Any:
@@ -705,7 +813,7 @@ def _revive_litellm_chunk(litellm_mod: Any, data: Any) -> Any:
             return cls.model_validate(data)
         except Exception:
             continue
-    return data
+    return _revive_fallback("litellm ModelResponseStream", data)
 
 
 def _construct_anthropic(type_: Any, data: Any) -> Any:
@@ -724,7 +832,7 @@ def _construct_anthropic(type_: Any, data: Any) -> Any:
         try:
             return type_.model_validate(data)
         except Exception:
-            return data
+            return _revive_fallback(_type_label("anthropic", type_), data)
 
 
 def _revive_anthropic(anthropic_mod: Any, data: dict[str, Any]) -> Any:
@@ -734,7 +842,8 @@ def _revive_anthropic(anthropic_mod: Any, data: dict[str, Any]) -> Any:
 
         return _construct_anthropic(Message, data)
     except Exception:
-        return data  # unknown SDK layout: hand back the JSON
+        # unknown SDK layout: hand back the JSON
+        return _revive_fallback("anthropic Message", data)
 
 
 def _revive_anthropic_beta(data: Any) -> Any:
@@ -767,7 +876,7 @@ def _revive_anthropic_chunk(data: Any) -> Any:
 
         return _construct_anthropic(RawMessageStreamEvent, data)
     except Exception:
-        return data
+        return _revive_fallback("anthropic RawMessageStreamEvent", data)
 
 
 def _revive_anthropic_beta_chunk(data: Any) -> Any:
@@ -794,11 +903,253 @@ def _revive_mcp(type_name: str, data: Any) -> Any:
         mcp_types = importlib.import_module("mcp.types")
         return getattr(mcp_types, type_name).model_validate(data)
     except Exception:
-        return data
+        return _revive_fallback(f"mcp {type_name}", data)
 
 
 def _is_stream_result(result: Any) -> bool:
     return isinstance(result, dict) and _STREAM_KEY in result
+
+
+# -- the provider-surface factory ---------------------------------------------
+#
+# Every patched SDK call surface (chat create/parse, Responses create/parse,
+# anthropic create, anthropic-beta create, litellm completion/acompletion)
+# runs the SAME wrapper ladder:
+#
+#   streaming-raw guard -> request build (_clean_kwargs) -> raw detection ->
+#   stream branch (lazy record / ReplayStream) -> raw branch (box + shim) ->
+#   plain branch (intercept + revive-if-dict)
+#
+# What differs per surface is captured in a _Surface descriptor; the two
+# builders below turn (original callable, descriptor) into the patched sync or
+# async method. Adding a provider surface is a descriptor plus an installer
+# line -- never a copied wrapper body -- and a fix to the ladder lands
+# everywhere at once.
+
+
+@dataclasses.dataclass(frozen=True)
+class _Surface:
+    """Everything provider-specific about one patched SDK call surface."""
+
+    # Recorded event name, e.g. "openai.chat.completions.create".
+    event_name: str
+    # Recorded dict + live call kwargs -> revived SDK object. kwargs matter for
+    # the structured-output parsers (response_format/text_format/tools).
+    revive: Callable[[Any, dict[str, Any]], Any]
+    # Recorded chunk -> revived SDK stream event. Required when supports_stream.
+    revive_chunk: "Callable[[Any], Any] | None" = None
+    # Raw path (`with_raw_response`): serialize r.parse() for recording. `_dump`
+    # (full python-mode dump) for chat/anthropic, `_dump_response`
+    # (exclude_unset json-mode) for Responses/beta -- per-surface because each
+    # must keep recording the exact shape existing traces already carry.
+    dump_raw: "Callable[[Any], Any] | None" = None
+    # Plain path: None = return the live SDK object and let the session record
+    # to_jsonable(obj) (chat/anthropic/litellm); a callable = record its output
+    # while handing the caller the genuine live object via the nbox pattern
+    # (Responses/beta record exclude_unset -- see _dump_response's docstring).
+    dump_response: "Callable[[Any], Any] | None" = None
+    # False for surfaces that never take stream=True (the .parse() helpers).
+    supports_stream: bool = True
+    # False for module-level functions with no raw-response wrapper (litellm):
+    # skips the streaming-raw guard and the raw branch entirely.
+    has_raw: bool = True
+    # True for methods (call_args[0] is self, excluded from the recorded
+    # request); False for module-level functions (litellm).
+    bound: bool = True
+
+
+def _build_sync_wrapper(original: Any, s: _Surface) -> Any:
+    """The patched sync method for `s` -- see the ladder description above."""
+
+    @functools.wraps(original)
+    def patched(*call_args: Any, **kwargs: Any) -> Any:
+        args = call_args[1:] if s.bound else call_args
+
+        def run_live() -> Any:
+            return original(*call_args, **kwargs)
+
+        if s.has_raw and _is_streaming_raw_request(kwargs):
+            if current_session() is not None:
+                _warn_streaming_raw_unsupported(s.event_name)
+            return run_live()
+        request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
+        raw = s.has_raw and _is_raw_request(kwargs)
+        if s.supports_stream and kwargs.get("stream"):
+            handled = stream_intercept("llm", s.event_name, request)
+            if handled is None:  # no session: fully transparent passthrough
+                return run_live()
+            tag, payload = handled
+            if tag == "replay":
+                assert s.revive_chunk is not None
+                stream: Any = ReplayStream(
+                    (s.revive_chunk(c) for c in _stream_chunks(payload, s.event_name)),
+                    error=_stream_error(payload), step=_stream_step(payload),
+                )
+            else:  # record live, lazily: chunks recorded as consumed
+                # Depth guard around the live stream-open: a nested patched
+                # provider (litellm streaming through the openai SDK) must not
+                # record the same logical stream twice. intercept() does this
+                # for non-stream calls; stream opens bypass intercept(), so the
+                # guard lives here.
+                token = _provider_depth.set(1)
+                try:
+                    res = run_live()
+                except Exception as e:
+                    payload.finalize(error=e, at_open=True)
+                    raise
+                finally:
+                    _provider_depth.reset(token)
+                if raw:
+                    res = res.parse()
+                stream = RecordingStream(res, payload, _dump_chunk)
+            return RawResponseShim(stream) if raw else stream
+        if raw:
+            # LangChain-style: caller wants the raw wrapper and parses it. The
+            # raw response object isn't JSON-able, so record the parsed payload
+            # and serve a shim on replay.
+            box: list[Any] = []
+
+            def live_raw() -> Any:
+                r = run_live()
+                box.append(r)
+                dump = s.dump_raw if s.dump_raw is not None else _dump
+                return dump(r.parse())
+
+            result = intercept("llm", s.event_name, request, live_raw)
+            if box:  # live/record: hand back the genuine raw response
+                return box[0]
+            if isinstance(result, dict):
+                result = s.revive(result, kwargs)
+            return RawResponseShim(result)
+        if s.dump_response is None:
+            # Replay serves recorded JSON; live calls return SDK objects.
+            # Revive dicts back into the SDK type so calling code (frameworks
+            # doing `resp.choices[0].message`) sees the same shape either way.
+            result = intercept("llm", s.event_name, request, run_live)
+            if isinstance(result, dict):
+                result = s.revive(result, kwargs)
+            return result
+        nbox: list[Any] = []
+
+        def live() -> Any:
+            r = run_live()
+            nbox.append(r)
+            assert s.dump_response is not None
+            return s.dump_response(r)
+
+        result = intercept("llm", s.event_name, request, live)
+        if nbox:  # record: hand back the genuine SDK object
+            return nbox[0]
+        if isinstance(result, dict):
+            result = s.revive(result, kwargs)
+        return result
+
+    return patched
+
+
+def _build_async_wrapper(original: Any, s: _Surface) -> Any:
+    """Async twin of `_build_sync_wrapper` -- same ladder, awaited live calls."""
+
+    @functools.wraps(original)
+    async def patched(*call_args: Any, **kwargs: Any) -> Any:
+        args = call_args[1:] if s.bound else call_args
+
+        async def run_live() -> Any:
+            return await original(*call_args, **kwargs)
+
+        if s.has_raw and _is_streaming_raw_request(kwargs):
+            if current_session() is not None:
+                _warn_streaming_raw_unsupported(s.event_name)
+            return await run_live()
+        request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
+        raw = s.has_raw and _is_raw_request(kwargs)
+        if s.supports_stream and kwargs.get("stream"):
+            handled = stream_intercept("llm", s.event_name, request)
+            if handled is None:
+                return await run_live()
+            tag, payload = handled
+            if tag == "replay":
+                assert s.revive_chunk is not None
+                stream: Any = AsyncReplayStream(
+                    (s.revive_chunk(c) for c in _stream_chunks(payload, s.event_name)),
+                    error=_stream_error(payload), step=_stream_step(payload),
+                )
+            else:
+                # See the sync builder: depth guard so a nested patched
+                # provider's stream isn't recorded twice.
+                token = _provider_depth.set(1)
+                try:
+                    res = await run_live()
+                except Exception as e:
+                    payload.finalize(error=e, at_open=True)
+                    raise
+                finally:
+                    _provider_depth.reset(token)
+                if raw:
+                    res = res.parse()
+                stream = AsyncRecordingStream(res, payload, _dump_chunk)
+            return RawResponseShim(stream) if raw else stream
+        if raw:
+            box: list[Any] = []
+
+            async def live_raw() -> Any:
+                r = await run_live()
+                box.append(r)
+                dump = s.dump_raw if s.dump_raw is not None else _dump
+                return dump(r.parse())
+
+            result = await intercept_async("llm", s.event_name, request, live_raw)
+            if box:
+                return box[0]
+            if isinstance(result, dict):
+                result = s.revive(result, kwargs)
+            return RawResponseShim(result)
+        if s.dump_response is None:
+            result = await intercept_async("llm", s.event_name, request, run_live)
+            if isinstance(result, dict):
+                result = s.revive(result, kwargs)
+            return result
+        nbox: list[Any] = []
+
+        async def live() -> Any:
+            r = await run_live()
+            nbox.append(r)
+            assert s.dump_response is not None
+            return s.dump_response(r)
+
+        result = await intercept_async("llm", s.event_name, request, live)
+        if nbox:
+            return nbox[0]
+        if isinstance(result, dict):
+            result = s.revive(result, kwargs)
+        return result
+
+    return patched
+
+
+def _install_surface(
+    undos: "list[Callable[[], None]]", target: Any, attr: str,
+    surface: _Surface, *, is_async: bool, gap: "str | None" = None,
+) -> None:
+    """Guarded install: a no-op when the target class or method is absent.
+
+    `gap` names the surface for a PatchGapWarning when it is missing: pass it
+    whenever absence means "the SDK layout moved" (the enclosing module/
+    namespace imported fine but the expected class or method is gone). Leave
+    it None only where absence is an EXPECTED old-SDK condition."""
+    if target is None or getattr(target, attr, None) is None:
+        if gap is not None:
+            mode = "async" if is_async else "sync"
+            _warn_patch_gap(
+                f"{surface.event_name}:{attr}:{mode}",
+                f"could not intercept {gap} ({mode}): the installed SDK does "
+                f"not expose it where this rewind release expects, so calls "
+                f"through it will be neither recorded nor replayed. The SDK "
+                f"layout moved -- check for a newer rewind release.",
+            )
+        return
+    build = _build_async_wrapper if is_async else _build_sync_wrapper
+    undos.append(_install_patch(target, attr, lambda orig: build(orig, surface)))
 
 
 # -- openai -----------------------------------------------------------------
@@ -820,125 +1171,24 @@ def patch_openai() -> Callable[[], None]:
 
     undos: list[Callable[[], None]] = []
     completions_mod = openai.resources.chat.completions
-    event_name = "openai.chat.completions.create"
-
-    def _build_create(original: Any) -> Any:
-        @functools.wraps(original)
-        def patched_create(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if _is_streaming_raw_request(kwargs):
-                if current_session() is not None:
-                    _warn_streaming_raw_unsupported(event_name)
-                return original(self, *args, **kwargs)
-            request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-            raw = _is_raw_request(kwargs)
-            if kwargs.get("stream"):
-                handled = stream_intercept("llm", event_name, request)
-                if handled is None:  # no session: fully transparent passthrough
-                    return original(self, *args, **kwargs)
-                tag, payload = handled
-                if tag == "replay":
-                    stream: Any = ReplayStream(
-                        (_revive_openai_chunk(c) for c in _stream_chunks(payload, event_name)),
-                        error=_stream_error(payload),
-                    )
-                else:  # record live, lazily: chunks recorded as consumed
-                    try:
-                        res = original(self, *args, **kwargs)
-                    except Exception as e:
-                        payload.finalize(error=e, at_open=True)
-                        raise
-                    if raw:
-                        res = res.parse()
-                    stream = RecordingStream(res, payload, _dump_chunk)
-                return RawResponseShim(stream) if raw else stream
-            if raw:
-                # LangChain-style: caller wants the raw wrapper and parses it.
-                box: list[Any] = []
-
-                def live_raw() -> Any:
-                    r = original(self, *args, **kwargs)
-                    box.append(r)
-                    return _dump(r.parse())
-
-                result = intercept("llm", event_name, request, live_raw)
-                if box:  # live/record: hand back the genuine raw response
-                    return box[0]
-                if isinstance(result, dict):
-                    result = _revive_openai(openai, result)
-                return RawResponseShim(result)
-            result = intercept(
-                "llm", event_name, request, lambda: original(self, *args, **kwargs)
-            )
-            # Replay serves recorded JSON; live calls return SDK objects.
-            # Revive dicts back into the SDK type so calling code (frameworks
-            # doing `resp.choices[0].message`) sees the same shape either way.
-            if isinstance(result, dict):
-                result = _revive_openai(openai, result)
-            return result
-
-        return patched_create
-
-    undos.append(_install_patch(completions_mod.Completions, "create", _build_create))
-
-    atarget = getattr(completions_mod, "AsyncCompletions", None)
-    if atarget is not None:
-
-        def _build_acreate(aoriginal: Any) -> Any:
-            @functools.wraps(aoriginal)
-            async def patched_acreate(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(event_name)
-                    return await aoriginal(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                raw = _is_raw_request(kwargs)
-                if kwargs.get("stream"):
-                    handled = stream_intercept("llm", event_name, request)
-                    if handled is None:
-                        return await aoriginal(self, *args, **kwargs)
-                    tag, payload = handled
-                    if tag == "replay":
-                        stream: Any = AsyncReplayStream(
-                            (_revive_openai_chunk(c) for c in _stream_chunks(payload, event_name)),
-                            error=_stream_error(payload),
-                        )
-                    else:
-                        try:
-                            res = await aoriginal(self, *args, **kwargs)
-                        except Exception as e:
-                            payload.finalize(error=e, at_open=True)
-                            raise
-                        if raw:
-                            res = res.parse()
-                        stream = AsyncRecordingStream(res, payload, _dump_chunk)
-                    return RawResponseShim(stream) if raw else stream
-                if raw:
-                    box: list[Any] = []
-
-                    async def live_raw() -> Any:
-                        r = await aoriginal(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump(r.parse())
-
-                    result = await intercept_async("llm", event_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_openai(openai, result)
-                    return RawResponseShim(result)
-                result = await intercept_async(
-                    "llm", event_name, request, lambda: aoriginal(self, *args, **kwargs)
-                )
-                if isinstance(result, dict):
-                    result = _revive_openai(openai, result)
-                return result
-
-            return patched_acreate
-
-        undos.append(_install_patch(atarget, "create", _build_acreate))
+    chat_create = _Surface(
+        event_name="openai.chat.completions.create",
+        revive=lambda d, kw: _revive_openai(openai, d),
+        revive_chunk=_revive_openai_chunk,
+        dump_raw=_dump,
+    )
+    _install_surface(
+        undos, completions_mod.Completions, "create", chat_create, is_async=False,
+        gap="openai chat.completions.create",
+    )
+    _install_surface(
+        undos, getattr(completions_mod, "AsyncCompletions", None), "create",
+        chat_create, is_async=True, gap="openai chat.completions.create",
+    )
 
     _patch_openai_parse(openai, completions_mod, undos)
     _patch_openai_responses(openai, undos)
+    _check_revival_canary("openai", "openai._models")
 
     def unpatch() -> None:
         for undo in reversed(undos):
@@ -997,137 +1247,23 @@ def _patch_openai_responses(openai: Any, undos: list[Callable[[], None]]) -> Non
         responses_mod = importlib.import_module("openai.resources.responses")
     except Exception:
         return
-    create_name = "openai.responses.create"
-
-    sync_target = getattr(responses_mod, "Responses", None)
-    if sync_target is not None and getattr(sync_target, "create", None) is not None:
-
-        def _build_create(original: Any) -> Any:
-            @functools.wraps(original)
-            def patched_create(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(create_name)
-                    return original(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                raw = _is_raw_request(kwargs)
-                if kwargs.get("stream"):
-                    handled = stream_intercept("llm", create_name, request)
-                    if handled is None:
-                        return original(self, *args, **kwargs)
-                    tag, payload = handled
-                    if tag == "replay":
-                        stream: Any = ReplayStream(
-                            (_revive_openai_response_chunk(c)
-                             for c in _stream_chunks(payload, create_name)),
-                            error=_stream_error(payload),
-                        )
-                    else:
-                        try:
-                            res = original(self, *args, **kwargs)
-                        except Exception as e:
-                            payload.finalize(error=e, at_open=True)
-                            raise
-                        if raw:
-                            res = res.parse()
-                        stream = RecordingStream(res, payload, _dump_chunk)
-                    return RawResponseShim(stream) if raw else stream
-                if raw:
-                    box: list[Any] = []
-
-                    def live_raw() -> Any:
-                        r = original(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump_response(r.parse())
-
-                    result = intercept("llm", create_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_openai_response(result)
-                    return RawResponseShim(result)
-                nbox: list[Any] = []
-
-                def live() -> Any:
-                    r = original(self, *args, **kwargs)
-                    nbox.append(r)
-                    return _dump_response(r)
-
-                result = intercept("llm", create_name, request, live)
-                if nbox:  # record: hand back the genuine SDK object
-                    return nbox[0]
-                if isinstance(result, dict):
-                    result = _revive_openai_response(result)
-                return result
-
-            return patched_create
-
-        undos.append(_install_patch(sync_target, "create", _build_create))
-
-    atarget = getattr(responses_mod, "AsyncResponses", None)
-    if atarget is not None and getattr(atarget, "create", None) is not None:
-
-        def _build_acreate(aoriginal: Any) -> Any:
-            @functools.wraps(aoriginal)
-            async def patched_acreate(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(create_name)
-                    return await aoriginal(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                raw = _is_raw_request(kwargs)
-                if kwargs.get("stream"):
-                    handled = stream_intercept("llm", create_name, request)
-                    if handled is None:
-                        return await aoriginal(self, *args, **kwargs)
-                    tag, payload = handled
-                    if tag == "replay":
-                        stream: Any = AsyncReplayStream(
-                            (_revive_openai_response_chunk(c)
-                             for c in _stream_chunks(payload, create_name)),
-                            error=_stream_error(payload),
-                        )
-                    else:
-                        try:
-                            res = await aoriginal(self, *args, **kwargs)
-                        except Exception as e:
-                            payload.finalize(error=e, at_open=True)
-                            raise
-                        if raw:
-                            res = res.parse()
-                        stream = AsyncRecordingStream(res, payload, _dump_chunk)
-                    return RawResponseShim(stream) if raw else stream
-                if raw:
-                    box: list[Any] = []
-
-                    async def live_raw() -> Any:
-                        r = await aoriginal(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump_response(r.parse())
-
-                    result = await intercept_async("llm", create_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_openai_response(result)
-                    return RawResponseShim(result)
-                nbox: list[Any] = []
-
-                async def live() -> Any:
-                    r = await aoriginal(self, *args, **kwargs)
-                    nbox.append(r)
-                    return _dump_response(r)
-
-                result = await intercept_async("llm", create_name, request, live)
-                if nbox:  # record: hand back the genuine SDK object
-                    return nbox[0]
-                if isinstance(result, dict):
-                    result = _revive_openai_response(result)
-                return result
-
-            return patched_acreate
-
-        undos.append(_install_patch(atarget, "create", _build_acreate))
+    responses_create = _Surface(
+        event_name="openai.responses.create",
+        revive=lambda d, kw: _revive_openai_response(d),
+        revive_chunk=_revive_openai_response_chunk,
+        dump_raw=_dump_response,
+        dump_response=_dump_response,
+    )
+    # From here on the `responses` module imported fine, so a missing class or
+    # method is a moved layout, not an old SDK: every install names its gap.
+    _install_surface(
+        undos, getattr(responses_mod, "Responses", None), "create",
+        responses_create, is_async=False, gap="openai responses.create",
+    )
+    _install_surface(
+        undos, getattr(responses_mod, "AsyncResponses", None), "create",
+        responses_create, is_async=True, gap="openai responses.create",
+    )
 
     _patch_openai_responses_parse(responses_mod, undos)
     _patch_openai_responses_streaming(responses_mod, undos)
@@ -1143,93 +1279,21 @@ def _patch_openai_responses_parse(
     via the SDK's `parse_response`. Raw-wrapper and streaming-raw variants are
     handled exactly as the create patch does. A no-op on SDKs without the
     helper (guarded by attr existence)."""
-    parse_name = "openai.responses.parse"
-
-    sync_target = getattr(responses_mod, "Responses", None)
-    if sync_target is not None and getattr(sync_target, "parse", None) is not None:
-
-        def _build_parse(original: Any) -> Any:
-            @functools.wraps(original)
-            def patched_parse(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(parse_name)
-                    return original(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                if _is_raw_request(kwargs):
-                    box: list[Any] = []
-
-                    def live_raw() -> Any:
-                        r = original(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump_response(r.parse())
-
-                    result = intercept("llm", parse_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_openai_response_parsed(result, kwargs)
-                    return RawResponseShim(result)
-                nbox: list[Any] = []
-
-                def live() -> Any:
-                    r = original(self, *args, **kwargs)
-                    nbox.append(r)
-                    return _dump_response(r)
-
-                result = intercept("llm", parse_name, request, live)
-                if nbox:  # record: hand back the genuine SDK object
-                    return nbox[0]
-                if isinstance(result, dict):
-                    result = _revive_openai_response_parsed(result, kwargs)
-                return result
-
-            return patched_parse
-
-        undos.append(_install_patch(sync_target, "parse", _build_parse))
-
-    atarget = getattr(responses_mod, "AsyncResponses", None)
-    if atarget is not None and getattr(atarget, "parse", None) is not None:
-
-        def _build_aparse(aoriginal: Any) -> Any:
-            @functools.wraps(aoriginal)
-            async def patched_aparse(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(parse_name)
-                    return await aoriginal(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                if _is_raw_request(kwargs):
-                    box: list[Any] = []
-
-                    async def live_raw() -> Any:
-                        r = await aoriginal(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump_response(r.parse())
-
-                    result = await intercept_async("llm", parse_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_openai_response_parsed(result, kwargs)
-                    return RawResponseShim(result)
-                nbox: list[Any] = []
-
-                async def live() -> Any:
-                    r = await aoriginal(self, *args, **kwargs)
-                    nbox.append(r)
-                    return _dump_response(r)
-
-                result = await intercept_async("llm", parse_name, request, live)
-                if nbox:  # record: hand back the genuine SDK object
-                    return nbox[0]
-                if isinstance(result, dict):
-                    result = _revive_openai_response_parsed(result, kwargs)
-                return result
-
-            return patched_aparse
-
-        undos.append(_install_patch(atarget, "parse", _build_aparse))
+    responses_parse = _Surface(
+        event_name="openai.responses.parse",
+        revive=_revive_openai_response_parsed,
+        dump_raw=_dump_response,
+        dump_response=_dump_response,
+        supports_stream=False,
+    )
+    _install_surface(
+        undos, getattr(responses_mod, "Responses", None), "parse",
+        responses_parse, is_async=False, gap="openai responses.parse",
+    )
+    _install_surface(
+        undos, getattr(responses_mod, "AsyncResponses", None), "parse",
+        responses_parse, is_async=True, gap="openai responses.parse",
+    )
 
 
 # -- Responses `with_streaming_response.create` (raw-SSE streaming) -----------
@@ -1303,7 +1367,10 @@ class _ReplayStreamingAPIResponse:
             for c in _stream_chunks(self._payload, self._event_name)
         )
         err = _stream_error(self._payload)
-        return AsyncReplayStream(chunks, err) if self._is_async else ReplayStream(chunks, err)
+        step = _stream_step(self._payload)
+        if self._is_async:
+            return AsyncReplayStream(chunks, err, step=step)
+        return ReplayStream(chunks, err, step=step)
 
     def parse(self) -> Any:
         # Awaited by the async SDK, called plainly by the sync SDK. Returning the
@@ -1327,14 +1394,17 @@ class _RecordStreamingCM:
 
     def __enter__(self) -> Any:
         self._cm = self._open_cm()
-        token = _streaming_shim_active.set(True)
+        # Depth guard: the inner (patched) responses.create call this __enter__
+        # triggers belongs to THIS shim -- suppress its raw-stream warning and
+        # any nested interception, exactly like a nested provider call.
+        token = _provider_depth.set(1)
         try:
             inner = self._cm.__enter__()
         except BaseException as e:
             self._recorder.finalize(error=e, at_open=True)
             raise
         finally:
-            _streaming_shim_active.reset(token)
+            _provider_depth.reset(token)
         return _RecordStreamingAPIResponse(inner, self._recorder)
 
     def __exit__(self, *exc: Any) -> Any:
@@ -1354,14 +1424,15 @@ class _AsyncRecordStreamingCM:
 
     async def __aenter__(self) -> Any:
         self._cm = self._open_cm()
-        token = _streaming_shim_active.set(True)
+        # See _RecordStreamingCM.__enter__: the inner patched call is ours.
+        token = _provider_depth.set(1)
         try:
             inner = await self._cm.__aenter__()
         except BaseException as e:
             self._recorder.finalize(error=e, at_open=True)
             raise
         finally:
-            _streaming_shim_active.reset(token)
+            _provider_depth.reset(token)
         return _AsyncRecordStreamingAPIResponse(inner, self._recorder)
 
     async def __aexit__(self, *exc: Any) -> Any:
@@ -1380,14 +1451,14 @@ class _ReplayStreamingCM:
     def __enter__(self) -> Any:
         return self._resp
 
-    def __exit__(self, *exc: Any) -> bool:
-        return False
+    def __exit__(self, *exc: Any) -> None:
+        return None
 
     async def __aenter__(self) -> Any:
         return self._resp
 
-    async def __aexit__(self, *exc: Any) -> bool:
-        return False
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
 
 
 def _patch_openai_responses_streaming(
@@ -1408,6 +1479,17 @@ def _patch_openai_responses_streaming(
     ):
         target = getattr(responses_mod, cls_name, None)
         if target is None or not hasattr(target, "__init__"):
+            # The responses module imported but the streaming-wrapper class is
+            # gone: the OpenAI Agents SDK's Runner.run_streamed path would
+            # silently degrade to per-call pass-through warnings. Say so now.
+            _warn_patch_gap(
+                f"openai:{cls_name}",
+                f"could not hook openai.resources.responses.{cls_name}: the "
+                f"installed SDK does not expose it, so raw-SSE streaming "
+                f"(the OpenAI Agents SDK's Runner.run_streamed) will pass "
+                f"through unrecorded (each call warns). The SDK layout moved "
+                f"-- check for a newer rewind release.",
+            )
             continue
 
         def _build_init(original_init: Any, is_async: bool = is_async) -> Any:
@@ -1461,88 +1543,21 @@ def _patch_openai_parse(
     different path than `create`, so it needs its own patch. Recorded under
     `openai.chat.completions.parse`; replay rehydrates the typed `.parsed`.
     A no-op on SDKs that predate the helper (guarded by attr existence)."""
-    parse_name = "openai.chat.completions.parse"
-
-    sync_target = completions_mod.Completions
-    if getattr(sync_target, "parse", None) is not None:
-
-        def _build_parse(original: Any) -> Any:
-            @functools.wraps(original)
-            def patched_parse(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    # with_streaming_response.parse(): a raw SSE context manager
-                    # we can't record faithfully -- pass through, like create.
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(parse_name)
-                    return original(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                if _is_raw_request(kwargs):
-                    # LangChain structured output: `with_raw_response.parse(...)`
-                    # then `.parse()` the wrapper. The raw LegacyAPIResponse isn't
-                    # JSON-able (recording it would capture only its repr), so
-                    # record the *parsed* completion and serve a shim on replay --
-                    # exactly as the create patch does for with_raw_response.
-                    box: list[Any] = []
-
-                    def live_raw() -> Any:
-                        r = original(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump(r.parse())
-
-                    result = intercept("llm", parse_name, request, live_raw)
-                    if box:  # live/record: hand back the genuine raw response
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_openai_parsed(result, kwargs)
-                    return RawResponseShim(result)
-                result = intercept(
-                    "llm", parse_name, request, lambda: original(self, *args, **kwargs)
-                )
-                if isinstance(result, dict):
-                    result = _revive_openai_parsed(result, kwargs)
-                return result
-
-            return patched_parse
-
-        undos.append(_install_patch(sync_target, "parse", _build_parse))
-
-    atarget = getattr(completions_mod, "AsyncCompletions", None)
-    if atarget is not None and getattr(atarget, "parse", None) is not None:
-
-        def _build_aparse(aoriginal: Any) -> Any:
-            @functools.wraps(aoriginal)
-            async def patched_aparse(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(parse_name)
-                    return await aoriginal(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                if _is_raw_request(kwargs):
-                    box: list[Any] = []
-
-                    async def live_raw() -> Any:
-                        r = await aoriginal(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump(r.parse())
-
-                    result = await intercept_async(
-                        "llm", parse_name, request, live_raw
-                    )
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_openai_parsed(result, kwargs)
-                    return RawResponseShim(result)
-                result = await intercept_async(
-                    "llm", parse_name, request, lambda: aoriginal(self, *args, **kwargs)
-                )
-                if isinstance(result, dict):
-                    result = _revive_openai_parsed(result, kwargs)
-                return result
-
-            return patched_aparse
-
-        undos.append(_install_patch(atarget, "parse", _build_aparse))
+    chat_parse = _Surface(
+        event_name="openai.chat.completions.parse",
+        revive=_revive_openai_parsed,
+        dump_raw=_dump,
+        supports_stream=False,
+    )
+    _install_surface(
+        undos, completions_mod.Completions, "parse", chat_parse, is_async=False,
+        gap="openai chat.completions.parse (structured output; openai>=1.40)",
+    )
+    _install_surface(
+        undos, getattr(completions_mod, "AsyncCompletions", None), "parse",
+        chat_parse, is_async=True,
+        gap="openai chat.completions.parse (structured output; openai>=1.40)",
+    )
 
 
 # -- litellm ------------------------------------------------------------------
@@ -1560,72 +1575,22 @@ def patch_litellm() -> Callable[[], None]:
         raise ImportError("patch_litellm() requires the `litellm` package") from e
 
     undos: list[Callable[[], None]] = []
-
-    def _build_completion(original: Any) -> Any:
-        @functools.wraps(original)
-        def patched_completion(*args: Any, **kwargs: Any) -> Any:
-            request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-            if kwargs.get("stream"):
-                handled = stream_intercept("llm", "litellm.completion", request)
-                if handled is None:
-                    return original(*args, **kwargs)
-                tag, payload = handled
-                if tag == "replay":
-                    return ReplayStream(
-                        (_revive_litellm_chunk(litellm, c)
-                         for c in _stream_chunks(payload, "litellm.completion")),
-                        error=_stream_error(payload),
-                    )
-                try:
-                    res = original(*args, **kwargs)
-                except Exception as e:
-                    payload.finalize(error=e, at_open=True)
-                    raise
-                return RecordingStream(res, payload, _dump_chunk)
-            result = intercept(
-                "llm", "litellm.completion", request, lambda: original(*args, **kwargs)
-            )
-            if isinstance(result, dict):  # served from trace: revive the SDK type
-                result = _revive_litellm(litellm, result)
-            return result
-
-        return patched_completion
-
-    undos.append(_install_patch(litellm, "completion", _build_completion))
-
-    if getattr(litellm, "acompletion", None) is not None:
-
-        def _build_acompletion(aoriginal: Any) -> Any:
-            @functools.wraps(aoriginal)
-            async def patched_acompletion(*args: Any, **kwargs: Any) -> Any:
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                if kwargs.get("stream"):
-                    handled = stream_intercept("llm", "litellm.acompletion", request)
-                    if handled is None:
-                        return await aoriginal(*args, **kwargs)
-                    tag, payload = handled
-                    if tag == "replay":
-                        return AsyncReplayStream(
-                            (_revive_litellm_chunk(litellm, c)
-                             for c in _stream_chunks(payload, "litellm.acompletion")),
-                            error=_stream_error(payload),
-                        )
-                    try:
-                        res = await aoriginal(*args, **kwargs)
-                    except Exception as e:
-                        payload.finalize(error=e, at_open=True)
-                        raise
-                    return AsyncRecordingStream(res, payload, _dump_chunk)
-                result = await intercept_async(
-                    "llm", "litellm.acompletion", request, lambda: aoriginal(*args, **kwargs)
-                )
-                if isinstance(result, dict):
-                    result = _revive_litellm(litellm, result)
-                return result
-
-            return patched_acompletion
-
-        undos.append(_install_patch(litellm, "acompletion", _build_acompletion))
+    litellm_surface = _Surface(
+        event_name="litellm.completion",
+        revive=lambda d, kw: _revive_litellm(litellm, d),
+        revive_chunk=lambda c: _revive_litellm_chunk(litellm, c),
+        has_raw=False,  # module-level functions: no with_raw_response wrapper
+        bound=False,
+    )
+    _install_surface(
+        undos, litellm, "completion", litellm_surface, is_async=False,
+        gap="litellm.completion",
+    )
+    _install_surface(
+        undos, litellm, "acompletion",
+        dataclasses.replace(litellm_surface, event_name="litellm.acompletion"),
+        is_async=True, gap="litellm.acompletion",
+    )
 
     def unpatch() -> None:
         for undo in reversed(undos):
@@ -1734,7 +1699,19 @@ class _RecordingMessageStream:
         self._final_recorded = False
 
     def _tap(self) -> Iterator[Any]:
-        for event in self._inner:
+        # Mirror RecordingStream.__next__: a pull that raises mid-stream must
+        # finalize the recorder with the error (chunks + error marker in the
+        # body), or the failure would be recorded as a plain truncation and
+        # replay would silently END the stream where the live run RAISED.
+        it = iter(self._inner)
+        while True:
+            try:
+                event = next(it)
+            except StopIteration:
+                return
+            except Exception as e:
+                self._recorder.finalize(error=e)
+                raise
             if _get(event, "type") in _ANTHROPIC_RAW_TYPES:
                 self._recorder.add(self._dump(event))
             yield event
@@ -1779,26 +1756,44 @@ class _RecordingMessageStream:
 
 class _ReplayMessageStream:
     """Serves a recorded messages.stream() offline: revived raw events for
-    iteration/text_stream, and the recorded final for get_final_message()."""
+    iteration/text_stream, and the recorded final for get_final_message().
+    A recorded mid-stream error replays after the consumed events -- raised via
+    make_replayed_error so it is catchable as the original provider class."""
 
-    def __init__(self, events: list[Any], final: Any) -> None:
+    def __init__(
+        self, events: list[Any], final: Any,
+        error: "dict[str, Any] | None" = None, step: int = -1,
+    ) -> None:
         self._events = events
         self._final = final
+        self._error = error
+        self._step = step
+        self._raised = False
 
     def __iter__(self) -> Iterator[Any]:
-        return iter(self._events)
+        for e in self._events:
+            yield e
+        if self._error is not None and not self._raised:
+            self._raised = True  # raise once across iterations, like ReplayStream
+            raise make_replayed_error(self._error, self._step)
 
     @property
     def text_stream(self) -> Iterator[str]:
-        for event in self._events:
+        for event in self:  # through __iter__, so a recorded error replays here too
             text = _event_text(event)
             if text is not None:
                 yield text
 
     def until_done(self) -> None:
-        pass
+        for _ in self:
+            pass
 
     def get_final_message(self) -> Any:
+        if self._final is None and self._error is not None:
+            # Live get_final_message() drains the stream and hits the error;
+            # replay must raise the same (original-class) exception, not a
+            # misleading "caller aborted" DivergenceError.
+            raise make_replayed_error(self._error, self._step)
         return _anthropic_final_or_raise(self._final)
 
     def get_final_text(self) -> str:
@@ -1822,7 +1817,16 @@ class _AsyncRecordingMessageStream:
         self._final_recorded = False
 
     async def _tap(self) -> AsyncIterator[Any]:
-        async for event in self._inner:
+        # See the sync _tap: record a mid-stream error, don't drop it.
+        it = self._inner.__aiter__()
+        while True:
+            try:
+                event = await it.__anext__()
+            except StopAsyncIteration:
+                return
+            except Exception as e:
+                self._recorder.finalize(error=e)
+                raise
             if _get(event, "type") in _ANTHROPIC_RAW_TYPES:
                 self._recorder.add(self._dump(event))
             yield event
@@ -1871,21 +1875,30 @@ class _AsyncRecordingMessageStream:
 class _AsyncReplayMessageStream:
     """Async twin of `_ReplayMessageStream`."""
 
-    def __init__(self, events: list[Any], final: Any) -> None:
+    def __init__(
+        self, events: list[Any], final: Any,
+        error: "dict[str, Any] | None" = None, step: int = -1,
+    ) -> None:
         self._events = events
         self._final = final
+        self._error = error
+        self._step = step
+        self._raised = False
 
     def __aiter__(self) -> AsyncIterator[Any]:
         async def gen() -> AsyncIterator[Any]:
             for e in self._events:
                 yield e
+            if self._error is not None and not self._raised:
+                self._raised = True
+                raise make_replayed_error(self._error, self._step)
 
         return gen()
 
     @property
     def text_stream(self) -> AsyncIterator[str]:
         async def gen() -> AsyncIterator[str]:
-            for event in self._events:
+            async for event in self:  # through __aiter__: recorded errors replay
                 text = _event_text(event)
                 if text is not None:
                     yield text
@@ -1893,9 +1906,12 @@ class _AsyncReplayMessageStream:
         return gen()
 
     async def until_done(self) -> None:
-        pass
+        async for _ in self:
+            pass
 
     async def get_final_message(self) -> Any:
+        if self._final is None and self._error is not None:
+            raise make_replayed_error(self._error, self._step)
         return _anthropic_final_or_raise(self._final)
 
     async def get_final_text(self) -> str:
@@ -1932,7 +1948,10 @@ class _AnthropicStreamManager:
         if tag == "replay":
             self._mode = "replay"
             events, final = _split_anthropic_final(_stream_chunks(payload, self._name))
-            return _ReplayMessageStream([_revive_anthropic_chunk(c) for c in events], final)
+            return _ReplayMessageStream(
+                [_revive_anthropic_chunk(c) for c in events], final,
+                error=_stream_error(payload), step=_stream_step(payload),
+            )
         self._mode = "record"
         self._real_mgr = self._make_real()
         real_stream = self._real_mgr.__enter__()
@@ -1969,7 +1988,10 @@ class _AsyncAnthropicStreamManager:
         if tag == "replay":
             self._mode = "replay"
             events, final = _split_anthropic_final(_stream_chunks(payload, self._name))
-            return _AsyncReplayMessageStream([_revive_anthropic_chunk(c) for c in events], final)
+            return _AsyncReplayMessageStream(
+                [_revive_anthropic_chunk(c) for c in events], final,
+                error=_stream_error(payload), step=_stream_step(payload),
+            )
         self._mode = "record"
         self._real_mgr = self._make_real()
         real_stream = await self._real_mgr.__aenter__()
@@ -1995,6 +2017,14 @@ def _patch_anthropic_stream(
     stream_name = "anthropic.messages.stream"
 
     sync_target = messages_mod.Messages
+    if not hasattr(sync_target, "stream"):
+        _warn_patch_gap(
+            "anthropic:messages.stream",
+            "could not hook anthropic messages.stream(): the installed SDK "
+            "does not expose it on Messages, so the stream() helper will run "
+            "live, unrecorded. The SDK layout moved -- check for a newer "
+            "rewind release.",
+        )
     if hasattr(sync_target, "stream"):
 
         def _build_stream(original: Any) -> Any:
@@ -2041,124 +2071,24 @@ def patch_anthropic() -> Callable[[], None]:
 
     undos: list[Callable[[], None]] = []
     messages_mod = anthropic.resources.messages
-    create_name = "anthropic.messages.create"
-
-    def _build_create(original: Any) -> Any:
-        @functools.wraps(original)
-        def patched_create(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if _is_streaming_raw_request(kwargs):
-                if current_session() is not None:
-                    _warn_streaming_raw_unsupported(create_name)
-                return original(self, *args, **kwargs)
-            request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-            raw = _is_raw_request(kwargs)
-            if kwargs.get("stream"):
-                handled = stream_intercept("llm", create_name, request)
-                if handled is None:
-                    return original(self, *args, **kwargs)
-                tag, payload = handled
-                if tag == "replay":
-                    stream: Any = ReplayStream(
-                        (_revive_anthropic_chunk(c) for c in _stream_chunks(payload, create_name)),
-                        error=_stream_error(payload),
-                    )
-                else:
-                    try:
-                        res = original(self, *args, **kwargs)
-                    except Exception as e:
-                        payload.finalize(error=e, at_open=True)
-                        raise
-                    if raw:
-                        res = res.parse()
-                    stream = RecordingStream(res, payload, _dump_chunk)
-                return RawResponseShim(stream) if raw else stream
-            if raw:
-                # LangChain-style: `messages.with_raw_response.create(...)` then
-                # `.parse()`. The raw LegacyAPIResponse isn't JSON-able, so record
-                # the parsed Message and serve a shim on replay (mirrors openai).
-                box: list[Any] = []
-
-                def live_raw() -> Any:
-                    r = original(self, *args, **kwargs)
-                    box.append(r)
-                    return _dump(r.parse())
-
-                result = intercept("llm", create_name, request, live_raw)
-                if box:
-                    return box[0]
-                if isinstance(result, dict):
-                    result = _revive_anthropic(anthropic, result)
-                return RawResponseShim(result)
-            result = intercept(
-                "llm", create_name, request, lambda: original(self, *args, **kwargs)
-            )
-            if isinstance(result, dict):
-                result = _revive_anthropic(anthropic, result)
-            return result
-
-        return patched_create
-
-    undos.append(_install_patch(messages_mod.Messages, "create", _build_create))
-
-    atarget = getattr(messages_mod, "AsyncMessages", None)
-    if atarget is not None:
-
-        def _build_acreate(aoriginal: Any) -> Any:
-            @functools.wraps(aoriginal)
-            async def patched_acreate(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(create_name)
-                    return await aoriginal(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                raw = _is_raw_request(kwargs)
-                if kwargs.get("stream"):
-                    handled = stream_intercept("llm", create_name, request)
-                    if handled is None:
-                        return await aoriginal(self, *args, **kwargs)
-                    tag, payload = handled
-                    if tag == "replay":
-                        stream: Any = AsyncReplayStream(
-                            (_revive_anthropic_chunk(c) for c in _stream_chunks(payload, create_name)),
-                            error=_stream_error(payload),
-                        )
-                    else:
-                        try:
-                            res = await aoriginal(self, *args, **kwargs)
-                        except Exception as e:
-                            payload.finalize(error=e, at_open=True)
-                            raise
-                        if raw:
-                            res = res.parse()
-                        stream = AsyncRecordingStream(res, payload, _dump_chunk)
-                    return RawResponseShim(stream) if raw else stream
-                if raw:
-                    box: list[Any] = []
-
-                    async def live_raw() -> Any:
-                        r = await aoriginal(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump(r.parse())
-
-                    result = await intercept_async("llm", create_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_anthropic(anthropic, result)
-                    return RawResponseShim(result)
-                result = await intercept_async(
-                    "llm", create_name, request, lambda: aoriginal(self, *args, **kwargs)
-                )
-                if isinstance(result, dict):
-                    result = _revive_anthropic(anthropic, result)
-                return result
-
-            return patched_acreate
-
-        undos.append(_install_patch(atarget, "create", _build_acreate))
+    messages_create = _Surface(
+        event_name="anthropic.messages.create",
+        revive=lambda d, kw: _revive_anthropic(anthropic, d),
+        revive_chunk=_revive_anthropic_chunk,
+        dump_raw=_dump,
+    )
+    _install_surface(
+        undos, messages_mod.Messages, "create", messages_create, is_async=False,
+        gap="anthropic messages.create",
+    )
+    _install_surface(
+        undos, getattr(messages_mod, "AsyncMessages", None), "create",
+        messages_create, is_async=True, gap="anthropic messages.create",
+    )
 
     _patch_anthropic_stream(anthropic, messages_mod, undos)
     _patch_anthropic_beta(anthropic, undos)
+    _check_revival_canary("anthropic", "anthropic._models")
 
     def unpatch() -> None:
         for undo in reversed(undos):
@@ -2183,137 +2113,23 @@ def _patch_anthropic_beta(anthropic: Any, undos: list[Callable[[], None]]) -> No
         beta_mod = importlib.import_module("anthropic.resources.beta.messages")
     except Exception:
         return
-    create_name = "anthropic.beta.messages.create"
-
-    sync_target = getattr(beta_mod, "Messages", None)
-    if sync_target is not None and getattr(sync_target, "create", None) is not None:
-
-        def _build_create(original: Any) -> Any:
-            @functools.wraps(original)
-            def patched_create(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(create_name)
-                    return original(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                raw = _is_raw_request(kwargs)
-                if kwargs.get("stream"):
-                    handled = stream_intercept("llm", create_name, request)
-                    if handled is None:
-                        return original(self, *args, **kwargs)
-                    tag, payload = handled
-                    if tag == "replay":
-                        stream: Any = ReplayStream(
-                            (_revive_anthropic_beta_chunk(c)
-                             for c in _stream_chunks(payload, create_name)),
-                            error=_stream_error(payload),
-                        )
-                    else:
-                        try:
-                            res = original(self, *args, **kwargs)
-                        except Exception as e:
-                            payload.finalize(error=e, at_open=True)
-                            raise
-                        if raw:
-                            res = res.parse()
-                        stream = RecordingStream(res, payload, _dump_chunk)
-                    return RawResponseShim(stream) if raw else stream
-                if raw:
-                    box: list[Any] = []
-
-                    def live_raw() -> Any:
-                        r = original(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump_response(r.parse())
-
-                    result = intercept("llm", create_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_anthropic_beta(result)
-                    return RawResponseShim(result)
-                nbox: list[Any] = []
-
-                def live() -> Any:
-                    r = original(self, *args, **kwargs)
-                    nbox.append(r)
-                    return _dump_response(r)
-
-                result = intercept("llm", create_name, request, live)
-                if nbox:  # record: hand back the genuine SDK object
-                    return nbox[0]
-                if isinstance(result, dict):
-                    result = _revive_anthropic_beta(result)
-                return result
-
-            return patched_create
-
-        undos.append(_install_patch(sync_target, "create", _build_create))
-
-    atarget = getattr(beta_mod, "AsyncMessages", None)
-    if atarget is not None and getattr(atarget, "create", None) is not None:
-
-        def _build_acreate(aoriginal: Any) -> Any:
-            @functools.wraps(aoriginal)
-            async def patched_acreate(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if _is_streaming_raw_request(kwargs):
-                    if current_session() is not None:
-                        _warn_streaming_raw_unsupported(create_name)
-                    return await aoriginal(self, *args, **kwargs)
-                request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
-                raw = _is_raw_request(kwargs)
-                if kwargs.get("stream"):
-                    handled = stream_intercept("llm", create_name, request)
-                    if handled is None:
-                        return await aoriginal(self, *args, **kwargs)
-                    tag, payload = handled
-                    if tag == "replay":
-                        stream: Any = AsyncReplayStream(
-                            (_revive_anthropic_beta_chunk(c)
-                             for c in _stream_chunks(payload, create_name)),
-                            error=_stream_error(payload),
-                        )
-                    else:
-                        try:
-                            res = await aoriginal(self, *args, **kwargs)
-                        except Exception as e:
-                            payload.finalize(error=e, at_open=True)
-                            raise
-                        if raw:
-                            res = res.parse()
-                        stream = AsyncRecordingStream(res, payload, _dump_chunk)
-                    return RawResponseShim(stream) if raw else stream
-                if raw:
-                    box: list[Any] = []
-
-                    async def live_raw() -> Any:
-                        r = await aoriginal(self, *args, **kwargs)
-                        box.append(r)
-                        return _dump_response(r.parse())
-
-                    result = await intercept_async("llm", create_name, request, live_raw)
-                    if box:
-                        return box[0]
-                    if isinstance(result, dict):
-                        result = _revive_anthropic_beta(result)
-                    return RawResponseShim(result)
-                nbox: list[Any] = []
-
-                async def live() -> Any:
-                    r = await aoriginal(self, *args, **kwargs)
-                    nbox.append(r)
-                    return _dump_response(r)
-
-                result = await intercept_async("llm", create_name, request, live)
-                if nbox:  # record: hand back the genuine SDK object
-                    return nbox[0]
-                if isinstance(result, dict):
-                    result = _revive_anthropic_beta(result)
-                return result
-
-            return patched_acreate
-
-        undos.append(_install_patch(atarget, "create", _build_acreate))
+    beta_create = _Surface(
+        event_name="anthropic.beta.messages.create",
+        revive=lambda d, kw: _revive_anthropic_beta(d),
+        revive_chunk=_revive_anthropic_beta_chunk,
+        dump_raw=_dump_response,
+        dump_response=_dump_response,
+    )
+    # The beta module imported: a missing class/method here is a moved layout
+    # (module absence -- an old SDK -- already returned above, silently).
+    _install_surface(
+        undos, getattr(beta_mod, "Messages", None), "create",
+        beta_create, is_async=False, gap="anthropic beta.messages.create",
+    )
+    _install_surface(
+        undos, getattr(beta_mod, "AsyncMessages", None), "create",
+        beta_create, is_async=True, gap="anthropic beta.messages.create",
+    )
 
 
 # -- mcp (Model Context Protocol) ---------------------------------------------

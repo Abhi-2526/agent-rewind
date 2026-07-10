@@ -71,6 +71,10 @@ STREAM_TRUNCATED_KEY = "__rewind_stream_truncated__"
 # what the agent saw. A stream that failed BEFORE any chunk keeps Event.error
 # (replay raises at stream-open, matching the live create-time failure).
 STREAM_ERROR_KEY = "__rewind_stream_error__"
+# Injected into a stream payload AT SERVE TIME ONLY (never written to disk):
+# the recorded event's seq, so a replayed stream that re-raises a mid-stream
+# error can report the real step instead of -1. Not part of the trace format.
+STREAM_STEP_KEY = "__rewind_stream_step__"
 
 # Single-key marker dicts that `from_jsonable` revives to `bytes`. A genuine
 # bytes value is serialized to one of these by the bytes branch; but a USER dict
@@ -193,9 +197,11 @@ def to_jsonable(
                 # through the same ladder as values (sets -> sorted list,
                 # objects -> address-normalized repr marker), then encode any
                 # non-string result as canonical JSON so the key string is
-                # process-independent.
+                # process-independent. `warn=warn` (not False): a key that
+                # degrades to a repr is the same fidelity loss as a value that
+                # does — the "you learn at record time" promise covers both.
                 kc = to_jsonable(
-                    k, warn=False, _path=f"{_path}<key>", _seen=_seen, _depth=_depth + 1
+                    k, warn=warn, _path=f"{_path}<key>", _seen=_seen, _depth=_depth + 1
                 )
                 sk = (
                     kc

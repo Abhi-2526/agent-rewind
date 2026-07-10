@@ -97,3 +97,102 @@ def test_cli_stats_tolerates_non_numeric_duration(tmp_path, capsys):
     out = capsys.readouterr()
     assert "Traceback" not in (out.out + out.err)
     assert rc == 0
+
+
+# -- stats price plumbing + diff exit codes + stepper fallback -----------------
+
+
+def _usage_trace(trace_path, model="gpt-4o"):
+    @rewind.llm(name="ask")
+    def ask(**kw):
+        return {"model": model,
+                "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 0}}
+
+    with rewind.record(trace_path):
+        ask(model=model)
+    return trace_path
+
+
+def test_stats_price_override_changes_cost(trace_path, capsys):
+    _usage_trace(trace_path)
+    assert main(["stats", str(trace_path), "--price", "gpt-4o=100/1"]) == 0
+    out = capsys.readouterr().out
+    assert "$100.00" in out
+
+
+def test_stats_malformed_price_is_exit_2(trace_path, capsys):
+    _usage_trace(trace_path)
+    for bad in ("gpt-4o", "gpt-4o=10", "gpt-4o=a/b", "gpt-4o=-1/5"):
+        assert main(["stats", str(trace_path), "--price", bad]) == 2
+        assert "error" in capsys.readouterr().err
+
+
+def test_stats_prices_file_paths(trace_path, tmp_path, capsys):
+    _usage_trace(trace_path)
+    good = tmp_path / "prices.json"
+    good.write_text('{"gpt-4o": [50, 1]}')
+    assert main(["stats", str(trace_path), "--prices-file", str(good)]) == 0
+    assert "$50.00" in capsys.readouterr().out
+
+    # object form
+    good.write_text('{"gpt-4o": {"input": 25, "output": 1}}')
+    assert main(["stats", str(trace_path), "--prices-file", str(good)]) == 0
+    assert "$25.00" in capsys.readouterr().out
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json")
+    assert main(["stats", str(trace_path), "--prices-file", str(bad_json)]) == 2
+    capsys.readouterr()
+
+    not_object = tmp_path / "arr.json"
+    not_object.write_text("[1, 2]")
+    assert main(["stats", str(trace_path), "--prices-file", str(not_object)]) == 2
+    capsys.readouterr()
+
+    bad_entry = tmp_path / "entry.json"
+    bad_entry.write_text('{"gpt-4o": [1]}')
+    assert main(["stats", str(trace_path), "--prices-file", str(bad_entry)]) == 2
+    assert main(["stats", str(trace_path), "--prices-file",
+                 str(tmp_path / "missing.json")]) == 2
+    capsys.readouterr()
+
+
+def test_diff_exit_codes_are_a_ci_gate(mixed_trace, trace_path, tmp_path, capsys):
+    same = main(["diff", str(mixed_trace), str(mixed_trace)])
+    assert same == 0
+
+    @rewind.llm(name="ask")
+    def ask(prompt):
+        return "a DIFFERENT answer"
+
+    other = tmp_path / "other.rewind"
+    with rewind.record(other):
+        ask("q")
+    assert main(["diff", str(mixed_trace), str(other)]) == 1
+    out = capsys.readouterr().out
+    assert "first divergence" in out
+
+
+def test_show_verbose_renders_error_events(trace_path, capsys):
+    @rewind.tool(name="boom")
+    def boom():
+        raise ValueError("kaput")
+
+    with pytest.raises(ValueError):
+        with rewind.record(trace_path):
+            boom()
+    assert main(["show", str(trace_path), "-v"]) == 0
+    out = capsys.readouterr().out
+    assert "ERR ValueError" in out
+    assert "kaput" in out
+
+
+def test_show_interactive_no_tui_uses_line_stepper(mixed_trace, capsys, monkeypatch):
+    """-i with --no-tui must use the stdin line stepper even where a TUI could
+    run; 'q' quits cleanly."""
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("n\nq\n"))
+    assert main(["show", str(mixed_trace), "-i", "--no-tui"]) == 0
+    out = capsys.readouterr().out
+    assert "commands:" in out  # the line stepper banner, not curses

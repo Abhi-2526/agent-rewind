@@ -193,3 +193,92 @@ def test_diverging_replay_has_no_spurious_unconsumed_warning(pytester, monkeypat
     out = result.stdout.str()
     assert "UnconsumedEventsWarning" not in out, out
     assert "recorded events" not in out, out
+
+
+VOLATILE_AGENT_TEST = '''
+import os
+import time
+import pytest
+import rewind
+
+@rewind.llm(name="m")
+def model(prompt, request_ts):
+    if os.environ.get("REWIND_ALLOW_LIVE") != "1":
+        raise AssertionError("live call during replay")
+    return f"echo:{prompt}"
+
+def _drop_ts(req):
+    if isinstance(req, dict) and isinstance(req.get("kwargs"), dict):
+        req = {**req, "kwargs": {k: v for k, v in req["kwargs"].items()
+                                 if k != "request_ts"}}
+    return req
+
+@pytest.mark.rewind_trace("volatile.rewind", normalize=_drop_ts)
+def test_volatile(rewind_session):
+    # request_ts differs every run: without normalize= this can never replay
+    # under strict matching.
+    assert model("hi", request_ts=time.time()) == "echo:hi"
+'''
+
+
+def test_marker_normalize_enables_strict_replay_of_volatile_prompt(
+    pytester, monkeypatch
+):
+    """The marker must forward normalize= to record AND replay -- the 0.5.0
+    volatile-fields story for plugin users, not just the context-manager API."""
+    pytester.makepyfile(test_agent=VOLATILE_AGENT_TEST)
+
+    monkeypatch.setenv("REWIND_ALLOW_LIVE", "1")
+    pytester.runpytest(*PLUGIN_ARGS, "--rewind-record").assert_outcomes(passed=1)
+
+    # Replay: a fresh timestamp is stamped into the request; strict matching
+    # passes only because normalize dropped it from the fingerprint on both
+    # sides. A live call would raise (env flag removed).
+    monkeypatch.delenv("REWIND_ALLOW_LIVE")
+    pytester.runpytest(*PLUGIN_ARGS).assert_outcomes(passed=1)
+
+    # Control: the same trace WITHOUT normalize on the replay side must
+    # diverge -- proving the marker kwarg is what made it pass.
+    pytester.makepyfile(
+        test_agent=VOLATILE_AGENT_TEST.replace(", normalize=_drop_ts", "")
+    )
+    result = pytester.runpytest(*PLUGIN_ARGS)
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*DivergenceError*"])
+
+
+REDACT_AGENT_TEST = '''
+import os
+import pytest
+import rewind
+
+@rewind.llm(name="m")
+def model(prompt, api_key):
+    if os.environ.get("REWIND_ALLOW_LIVE") != "1":
+        raise AssertionError("live call during replay")
+    return f"echo:{prompt}"
+
+def _scrub(payload):
+    if isinstance(payload, dict) and isinstance(payload.get("kwargs"), dict):
+        payload = {**payload,
+                   "kwargs": {k: ("<redacted>" if k == "api_key" else v)
+                              for k, v in payload["kwargs"].items()}}
+    return payload
+
+@pytest.mark.rewind_trace("redacted.rewind", redact=_scrub)
+def test_redacted(rewind_session):
+    assert model("hi", api_key="sk-SECRET-123") == "echo:hi"
+'''
+
+
+def test_marker_redact_scrubs_recorded_trace(pytester, monkeypatch):
+    pytester.makepyfile(test_agent=REDACT_AGENT_TEST)
+    monkeypatch.setenv("REWIND_ALLOW_LIVE", "1")
+    pytester.runpytest(*PLUGIN_ARGS, "--rewind-record").assert_outcomes(passed=1)
+
+    golden = pytester.path / "redacted.rewind"
+    assert "sk-SECRET-123" not in golden.read_text()
+
+    # Redaction never desyncs replay identity: the identical call replays.
+    monkeypatch.delenv("REWIND_ALLOW_LIVE")
+    pytester.runpytest(*PLUGIN_ARGS).assert_outcomes(passed=1)

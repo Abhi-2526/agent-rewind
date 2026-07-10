@@ -203,3 +203,34 @@ def test_replay_rejects_matcher_class_passed_instead_of_instance():
 
     with _pytest.raises(TypeError, match="instance"):
         get_matcher(StrictMatcher)  # forgot the ()
+
+
+def test_require_full_consumption_fails_on_fuzzy_skip(trace_path):
+    """require_full_consumption promises 'the whole trace replayed'. A fuzzy
+    match that SKIPS past a recorded event advances the cursor without serving
+    it -- the gate must fail on the served count, not pass on cursor progress."""
+    import warnings as _warnings
+
+    @rewind.llm(name="llm")
+    def call(prompt):
+        return f"resp:{prompt}"
+
+    with rewind.record(trace_path):
+        call("the weather in san francisco today please")
+        call("unrelated middle step about database schemas and referential integrity")
+        call("the weather in san francisco tomorrow please")
+
+    with _warnings.catch_warnings():
+        _warnings.simplefilter("ignore", FuzzyMatchWarning)
+        with pytest.raises(AssertionError, match="never served"):
+            with rewind.replay(trace_path, match="fuzzy", require_full_consumption=True):
+                call("the weather in san francisco today please")
+                call("the weather in san francisco tomorrow please")  # skips event 1
+
+    # Serving everything (in order) still satisfies the gate under fuzzy.
+    with _warnings.catch_warnings():
+        _warnings.simplefilter("ignore", FuzzyMatchWarning)
+        with rewind.replay(trace_path, match="fuzzy", require_full_consumption=True):
+            call("the weather in san francisco today please")
+            call("unrelated middle step about database schemas and referential integrity")
+            call("the weather in san francisco tomorrow please")

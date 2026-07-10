@@ -28,7 +28,8 @@ twine upload dist/*             # prompts for PyPI credentials
 
 ## 3. Per-release checklist
 
-1. `pytest` green, `ruff check src tests` clean.
+1. `pytest` green, `ruff check src tests` clean, `mypy src/rewind` clean
+   (CI runs all three).
 2. Update CHANGELOG.md; move "(unreleased)" to the version+date.
 3. Bump `version` in pyproject.toml AND `__version__` in
    src/rewind/__init__.py (keep them equal).

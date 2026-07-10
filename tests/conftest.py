@@ -60,3 +60,21 @@ def make_agent(backend: Backend):
 @pytest.fixture
 def trace_path(tmp_path):
     return tmp_path / "run.rewind"
+
+
+def shadow_module(monkeypatch, name: str, mod: Any) -> None:
+    """Install a fake module in sys.modules, PURGING any cached real module
+    and all its submodules for the test's duration (monkeypatch restores
+    them on teardown).
+
+    Shadowing only the top-level key is not hermetic: if any earlier test
+    imported the real SDK (directly, or transitively via a framework
+    importorskip), deep imports like `from openai.types.chat import ...`
+    resolve against the cached REAL submodule instead of the fake tree --
+    making every fake-SDK test order-dependent. The purge makes the fake
+    win regardless of what ran before."""
+    import sys
+
+    for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
+        monkeypatch.delitem(sys.modules, key)
+    monkeypatch.setitem(sys.modules, name, mod)

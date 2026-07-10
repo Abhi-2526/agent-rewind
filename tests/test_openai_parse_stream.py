@@ -2,23 +2,27 @@
 output), the chat.completions.stream() context-manager helper, and the
 with_raw_response / with_streaming_response wrappers.
 
-Real openai isn't installed here, so revival degrades to the recorded dict
-(documented best-effort); round-trip equality is asserted against the live
-`.model_dump()`. The fake SDK models the real call paths: .stream() internally
-calls self.create(stream=True) and wraps it in a ChatCompletionStream-shaped
-object that reads raw_stream.response, exactly like openai>=1.40.
+These tests inject a FAKE openai module into sys.modules (whether or not the
+real SDK is installed), so revival deliberately degrades to the recorded dict
+(the documented best-effort path, now accompanied by ReviveFallbackWarning);
+round-trip equality is asserted against the live `.model_dump()`. Real-SDK
+behavior is covered separately by the httpx.MockTransport suites
+(test_openai_responses.py, test_anthropic_integration.py). The fake SDK models
+the real call paths: .stream() internally calls self.create(stream=True) and
+wraps it in a ChatCompletionStream-shaped object that reads
+raw_stream.response, exactly like openai>=1.40.
 """
 
 from __future__ import annotations
 
 import asyncio
-import sys
 import types
 import warnings
 
 import pytest
 
 import rewind
+from conftest import shadow_module
 from rewind.integrations import (
     AsyncRecordingStream,
     AsyncReplayStream,
@@ -264,7 +268,7 @@ def fake_openai(monkeypatch):
     resources_mod = types.ModuleType("openai.resources")
     resources_mod.chat = chat_mod
     mod.resources = resources_mod
-    monkeypatch.setitem(sys.modules, "openai", mod)
+    shadow_module(monkeypatch, "openai", mod)
     return mod
 
 
@@ -342,7 +346,7 @@ def test_patch_openai_parse_absent_on_old_sdk_is_noop(monkeypatch, trace_path):
     resources_mod = types.ModuleType("openai.resources")
     resources_mod.chat = chat_mod
     mod.resources = resources_mod
-    monkeypatch.setitem(sys.modules, "openai", mod)
+    shadow_module(monkeypatch, "openai", mod)
 
     unpatch = patch_openai()  # must not raise despite missing parse/stream
     try:

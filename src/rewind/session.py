@@ -1,15 +1,20 @@
 """Sessions: the state machine behind record / replay / fork.
 
-Concurrency model: every call takes the session-wide re-entrant lock only
-to assign its seq (call-start order) and to append the finished event; the
-live call itself (sync `live_fn()` or async `await live_fn()`) runs UNLOCKED.
-Concurrent LLM/tool calls therefore really overlap at record time, whether
-they come from asyncio tasks or from raw threads -- and a slow synchronous
-call bridged onto an event loop (`asyncio.to_thread`) never stalls the loop
-by holding the lock across its duration. Events land on disk in COMPLETION
-order with call-start seqs -- `Trace.load` re-sorts by seq so replay sees
-start order. For runs whose concurrent ordering is nondeterministic, use
-`match="parallel"` (identity-based serving).
+Concurrency model: the session-wide re-entrant lock covers only the small
+stateful core -- the replay match decision (cursor/consumed bookkeeping),
+seq reservation (call-start order), and appending a finished event. Request
+canonicalization, fingerprinting, and the user's redactor run BEFORE the
+lock; the live call itself (sync `live_fn()` or async `await live_fn()`) and
+replay delivery (the `on_step` callback, a `break_at` breakpoint, raising a
+replayed error) run AFTER it. Concurrent LLM/tool calls therefore really
+overlap at record time, whether they come from asyncio tasks or from raw
+threads -- a slow synchronous call bridged onto an event loop
+(`asyncio.to_thread`) never stalls the loop by holding the lock across its
+duration, and sitting at a `break_at` prompt does not freeze other threads'
+calls. Events land on disk in COMPLETION order with call-start seqs --
+`Trace.load` re-sorts by seq so replay sees start order. For runs whose
+concurrent ordering is nondeterministic, use `match="parallel"`
+(identity-based serving).
 
 Context propagation: the current session lives in a contextvars.ContextVar,
 so async tasks spawned within a `with rewind.record(...)` block inherit it,
@@ -42,6 +47,7 @@ from .matching import Matcher, get_matcher
 from .trace import (
     STREAM_ERROR_KEY,
     STREAM_KEY,
+    STREAM_STEP_KEY,
     STREAM_TRUNCATED_KEY,
     Event,
     Normalizer,
@@ -254,6 +260,11 @@ class Session:
         self.on_step = on_step
         self.break_at = break_at
         self.cursor = 0
+        # Events actually SERVED from the trace this session. Distinct from
+        # `cursor`: fuzzy matching can skip past events (cursor jumps) without
+        # serving them, and the parallel matcher serves out of order. This is
+        # the honest measure behind require_full_consumption.
+        self._served = 0
         # Live-suffix events (a fork going live past the boundary) get seqs from
         # a DEDICATED counter starting at the fork boundary -- not from `cursor`.
         # `cursor` tracks how far the prefix has been consumed, which for a
@@ -297,21 +308,27 @@ class Session:
     # -- core interception ------------------------------------------------
 
     def handle(self, kind: str, name: str, request: Any, live_fn: Callable[[], Any]) -> Any:
-        # Mirror handle_async: decide + reserve seq under the lock, then run the
-        # live call UNLOCKED so a slow synchronous call (e.g. a @rewind.tool
-        # bridged onto an event loop via asyncio.to_thread) never serializes the
-        # whole session or stalls the loop. Events still carry call-start seqs
-        # and are re-sorted by seq on load, so ordering is preserved.
+        # _prepare (canonicalization, fingerprint, the user's redactor) reads
+        # only immutable session config, so it runs BEFORE the lock: concurrent
+        # calls never serialize on payload size or a slow redactor. Under the
+        # lock: the replay match decision and seq reservation. After it: the
+        # live call (so a slow synchronous call bridged onto an event loop via
+        # asyncio.to_thread never stalls the loop) or, when serving, delivery
+        # (on_step / break_at / raising -- user code stays outside the lock).
+        # Events still carry call-start seqs and are re-sorted by seq on load.
+        req, fp = self._prepare(kind, name, request)
+        serve: Event | None = None
         with self._lock:
-            req, fp = self._prepare(kind, name, request)
-
             if self.mode is Mode.REPLAY:
                 go_live, ev = self._replay_or_live(kind, name, req, fp)
                 if not go_live:
                     assert ev is not None
-                    return self._serve_event(ev)
-
-            seq, live = self._reserve_seq()
+                    self._consume(ev)
+                    serve = ev
+            if serve is None:
+                seq, live = self._reserve_seq()
+        if serve is not None:
+            return self._deliver(serve)
 
         t0 = time.perf_counter()
         try:
@@ -341,20 +358,22 @@ class Session:
     async def handle_async(
         self, kind: str, name: str, request: Any, live_fn: Callable[[], Awaitable[Any]]
     ) -> Any:
-        # Serving from a trace never awaits; only live paths do. We compute
-        # the decision under the lock, then await outside it so one slow
-        # tool call doesn't serialize the whole agent at record time...
-        # except it must, for deterministic event ordering (v0 contract).
+        # Mirror handle(): prepare before the lock, decide + reserve under it,
+        # await the live call (or deliver a served event) after it. Serving
+        # from a trace never awaits; only live paths do.
+        req, fp = self._prepare(kind, name, request)
+        serve: Event | None = None
         with self._lock:
-            req, fp = self._prepare(kind, name, request)
-
             if self.mode is Mode.REPLAY:
                 go_live, ev = self._replay_or_live(kind, name, req, fp)
                 if not go_live:
                     assert ev is not None
-                    return self._serve_event(ev)
-
-            seq, live = self._reserve_seq()
+                    self._consume(ev)
+                    serve = ev
+            if serve is None:
+                seq, live = self._reserve_seq()
+        if serve is not None:
+            return self._deliver(serve)
 
         t0 = time.perf_counter()
         try:
@@ -392,17 +411,27 @@ class Session:
         recorder is finalized, so only chunks the caller actually pulled
         are recorded.
         """
+        req, fp = self._prepare(kind, name, request)
+        serve: Event | None = None
         with self._lock:
-            req, fp = self._prepare(kind, name, request)
             if self.mode is Mode.REPLAY:
                 go_live, ev = self._replay_or_live(kind, name, req, fp)
                 if not go_live:
                     assert ev is not None
-                    return ("replay", self._serve_event(ev))
-            seq, live = self._reserve_seq()
-            rec = StreamRecorder(self, seq, kind, name, fp, req, live=live)
-            self._pending_streams.add(rec)
-            return ("record", rec)
+                    self._consume(ev)
+                    serve = ev
+            if serve is None:
+                seq, live = self._reserve_seq()
+                rec = StreamRecorder(self, seq, kind, name, fp, req, live=live)
+                self._pending_streams.add(rec)
+                return ("record", rec)
+        payload = self._deliver(serve)
+        if isinstance(payload, dict) and STREAM_KEY in payload:
+            # Tag the served payload (a fresh from_jsonable copy, never the
+            # trace's own dict) with the event's seq so a replayed mid-stream
+            # error can carry the real step.
+            payload = {**payload, STREAM_STEP_KEY: serve.seq}
+        return ("replay", payload)
 
     # -- branches ----------------------------------------------------------
 
@@ -420,17 +449,22 @@ class Session:
             self.cursor, kind, name, fp, req, self.trace, self.live_from
         )
 
-    def _serve_from_trace(self, kind: str, name: str, req: Any, fp: str) -> Any:
-        assert self.matcher is not None
-        ev = self.matcher.match(self.cursor, kind, name, fp, req, self.trace)
-        return self._serve_event(ev)
+    def _consume(self, ev: Event) -> None:
+        """Bookkeeping for a served event -- must run under the lock.
 
-    def _serve_event(self, ev: Event) -> Any:
-        # Advance past the served event, not just by one: fuzzy matching may
-        # skip ahead, and replay never goes backwards. (Recorded seq == index.)
-        # max() because the parallel matcher can serve events out of order;
-        # the cursor tracks the furthest point of the trace touched so far.
+        Advance past the served event, not just by one: fuzzy matching may
+        skip ahead, and replay never goes backwards. (Recorded seq == index.)
+        max() because the parallel matcher can serve events out of order;
+        the cursor tracks the furthest point of the trace touched so far.
+        `_served` counts events actually delivered -- fuzzy skips move the
+        cursor but not this count."""
         self.cursor = max(self.cursor, ev.seq + 1)
+        self._served += 1
+
+    def _deliver(self, ev: Event) -> Any:
+        """Hand a consumed event to the agent -- runs OUTSIDE the lock, so the
+        user's on_step callback, a break_at debugger pause, and the raise of a
+        replayed error never block other threads' calls."""
         if self.on_step is not None:
             self.on_step(ev)
         if self.break_at is not None and ev.seq == self.break_at:
@@ -564,6 +598,28 @@ class Session:
         if body is None or isinstance(body, (dict, list, str, bool, int, float)):
             if hasattr(e, "body"):
                 attrs["body"] = body
+        # A provider error usually wraps the live httpx response. The OBJECT
+        # can't be recorded, but the two things recovery code actually reads
+        # off it -- status_code and headers (retry-after backoff logic) -- are
+        # scalars. make_replayed_error serves them back on a synthetic
+        # `.response` shim; like everything here, they pass through the
+        # redactor before touching disk (headers can carry secrets).
+        resp = getattr(e, "response", None)
+        if resp is not None:
+            rinfo: dict[str, Any] = {}
+            sc = getattr(resp, "status_code", None)
+            if isinstance(sc, int) and not isinstance(sc, bool):
+                rinfo["status_code"] = sc
+            headers = getattr(resp, "headers", None)
+            if headers is not None:
+                try:
+                    rinfo["headers"] = {
+                        str(k): str(v) for k, v in dict(headers).items()
+                    }
+                except Exception:
+                    pass  # exotic headers object; skip rather than crash a record
+            if rinfo:
+                attrs["response"] = rinfo
         if attrs:
             err["attrs"] = attrs
         # redaction may transform the dict; make_replayed_error degrades
@@ -637,10 +693,18 @@ async def intercept_async(
 
 
 def stream_intercept(kind: str, name: str, request: Any) -> tuple[str, Any] | None:
-    """Streaming twin of intercept(). None means no session: pass through."""
+    """Streaming twin of intercept(). None means pass through: either no
+    session is active, or this is a NESTED provider stream (litellm streaming
+    through the openai SDK, say) already being recorded by the outer wrapper --
+    every stream_intercept caller is a provider surface, so the re-entrancy
+    guard applies unconditionally. The outer wrapper sets the depth around its
+    live stream-open call (see the surface factory), since stream recording is
+    lazy and never passes through intercept()."""
     s = current_session()
     if s is None:
         _warn_if_threadless()
+        return None
+    if _provider_depth.get() > 0:  # nested provider stream: already captured above
         return None
     return s.handle_stream(kind, name, request)
 
@@ -737,14 +801,14 @@ def replay(
         _provider_depth.reset(_depth_token)
         _current.reset(token)
         _session_exited()
-        # Stateful matchers (parallel) know exactly which events were served;
-        # positional matchers are measured by how far the cursor got.
-        consumed_set = getattr(s.matcher, "consumed", None)
-        consumed = len(consumed_set) if consumed_set is not None else s.cursor
-        if not body_failed and consumed < len(trace.events):
+        # Count events actually SERVED, not cursor progress: fuzzy matching can
+        # skip past events without serving them, and "the whole trace replayed"
+        # must mean every event was delivered to the agent.
+        if not body_failed and s._served < len(trace.events):
             msg = (
-                f"replay consumed {consumed} of {len(trace.events)} recorded events; "
-                f"the run ended earlier than the recording"
+                f"replay served {s._served} of {len(trace.events)} recorded "
+                f"events; the rest were never served (the run ended earlier "
+                f"than the recording, or fuzzy matching skipped past them)"
             )
             if require_full_consumption:
                 raise AssertionError(msg)
@@ -776,10 +840,25 @@ def fork(
         raise ValueError(
             f"fork point {at} out of range: trace has {len(trace.events)} events"
         )
+    matcher = get_matcher(match)
+    if not getattr(matcher, "positional", True) and not callable(
+        getattr(matcher, "serve_prefix", None)
+    ):
+        # Fail at fork() entry with the contract, not mid-run with an assert:
+        # a non-positional matcher has no cursor to compare against the fork
+        # boundary, so fork needs its serve_prefix() to bound prefix serving.
+        raise TypeError(
+            f"fork() with a non-positional matcher requires a serve_prefix() "
+            f"method: {type(matcher).__name__} sets positional=False but does "
+            f"not define one. Implement serve_prefix(cursor, kind, name, fp, "
+            f"request, trace, limit) returning the recorded Event to serve or "
+            f"None to go live (see FuzzyMatcher/ParallelMatcher), or use a "
+            f"positional matcher."
+        )
     s = Session(
         Mode.REPLAY,
         trace=trace,
-        matcher=get_matcher(match),
+        matcher=matcher,
         live_from=at,
         write_path=save_as,
         redact=redact,

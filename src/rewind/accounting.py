@@ -32,25 +32,33 @@ class ModelPrice:
     output: float
 
 
-# Approximate list prices (USD per 1M tokens), current as of mid-2026. These
-# are a convenience default, not a source of truth: verify against provider
-# pricing and override via `account(trace, prices=...)`, `rewind stats
-# --price MODEL=IN/OUT`, or `--prices-file`. Keyed by a normalized model
-# prefix; longest-prefix lookup means `gpt-4o-mini` never collides with
-# `gpt-4o`, nor `gpt-4o` with `gpt-4`. NOTE: prefix matching can only be as
-# right as the keys present -- e.g. `gpt-4-1106-preview` (a Turbo model) needs
-# its own key or it falls back to the base `gpt-4` price, so the common Turbo
-# snapshots are listed explicitly below. A truly unknown model is reported
-# `unpriced` rather than silently mis-priced only when NO key is a prefix.
-# Cached-token discounts are intentionally not modeled (cached input billed at
-# full rate) -- a documented approximation.
+# Approximate list prices (USD per 1M tokens). These are a convenience
+# default, not a source of truth: model families change price faster than this
+# library releases, so verify against provider pricing and override via
+# `account(trace, prices=...)`, `rewind stats --price MODEL=IN/OUT`, or
+# `--prices-file`. Keyed by a normalized model prefix; longest-prefix lookup
+# means `gpt-4o-mini` never collides with `gpt-4o`, nor `gpt-4o` with `gpt-4`,
+# and `price_for` refuses to let a digit-final key capture a DOTTED version
+# bump (`gpt-4` is not a price for `gpt-4.1`). NOTE: prefix matching can only
+# be as right as the keys present -- e.g. `gpt-4-1106-preview` (a Turbo model)
+# needs its own key or it falls back to the base `gpt-4` price, so the common
+# Turbo snapshots are listed explicitly below. A truly unknown model is
+# reported `unpriced` rather than silently mis-priced only when NO key is a
+# prefix. Cached-token discounts are intentionally not modeled (cached input
+# billed at full rate) -- a documented approximation.
 DEFAULT_PRICES: dict[str, ModelPrice] = {
     "claude-opus-4-8": ModelPrice(5, 25),
     "claude-opus-4-7": ModelPrice(5, 25),
     "claude-opus-4-6": ModelPrice(5, 25),
     "claude-opus-4-5": ModelPrice(5, 25),
+    # Opus 4 / 4.1 predate the 4.5-era price cut; the bare "claude-opus-4" key
+    # also covers the dated "claude-opus-4-20250514" snapshot (longer keys win
+    # for 4-1 and 4-5..4-8).
+    "claude-opus-4-1": ModelPrice(15, 75),
+    "claude-opus-4": ModelPrice(15, 75),
     "claude-sonnet-5": ModelPrice(3, 15),
     "claude-sonnet-4-6": ModelPrice(3, 15),
+    "claude-sonnet-4": ModelPrice(3, 15),
     "claude-haiku-4-5": ModelPrice(1, 5),
     "claude-fable-5": ModelPrice(10, 50),
     "claude-3-5-sonnet": ModelPrice(3, 15),
@@ -58,6 +66,13 @@ DEFAULT_PRICES: dict[str, ModelPrice] = {
     "claude-3-opus": ModelPrice(15, 75),
     "claude-3-sonnet": ModelPrice(3, 15),
     "claude-3-haiku": ModelPrice(0.25, 1.25),
+    "gpt-5-mini": ModelPrice(0.25, 2),
+    "gpt-5-nano": ModelPrice(0.05, 0.4),
+    "gpt-5": ModelPrice(1.25, 10),
+    "gpt-4.1-mini": ModelPrice(0.4, 1.6),
+    "gpt-4.1-nano": ModelPrice(0.1, 0.4),
+    "gpt-4.1": ModelPrice(2, 8),
+    "gpt-4.5": ModelPrice(75, 150),  # covers the -preview form
     "gpt-4o-mini": ModelPrice(0.15, 0.6),
     "gpt-4o": ModelPrice(2.5, 10),
     # GPT-4 Turbo and its dated -preview snapshots are $10/$30, distinct from
@@ -69,9 +84,13 @@ DEFAULT_PRICES: dict[str, ModelPrice] = {
     "gpt-4-vision-preview": ModelPrice(10, 30),
     "gpt-4": ModelPrice(30, 60),
     "gpt-3.5-turbo": ModelPrice(0.5, 1.5),
+    "o1-pro": ModelPrice(150, 600),
     "o1-mini": ModelPrice(1.1, 4.4),
     "o1": ModelPrice(15, 60),
+    "o3-pro": ModelPrice(20, 80),
     "o3-mini": ModelPrice(1.1, 4.4),
+    "o3": ModelPrice(2, 8),
+    "o4-mini": ModelPrice(1.1, 4.4),
 }
 
 # Trailing provider-version suffix: a Vertex-style "@20251101" date tag.
@@ -133,13 +152,23 @@ def normalize_model(name: str) -> str:
 
 def price_for(name: str, prices: dict[str, ModelPrice]) -> ModelPrice | None:
     """Longest-prefix price lookup over the (normalized) model name. Returns
-    None when nothing in the table is a prefix of the model."""
+    None when nothing in the table is a prefix of the model.
+
+    A key that ends in a digit never captures a DOTTED version bump: `gpt-4.1`
+    is a different family with its own pricing, so matching it to a `gpt-4` key
+    would silently misbill by an order of magnitude. Dated snapshots continue
+    with a dash (`gpt-4-0613`, `gpt-4o-2024-08-06`) and still match. Unpriced
+    (None) is loud downstream; a wrong price is silent -- prefer loud."""
     n = normalize_model(name)
     best: ModelPrice | None = None
     best_len = -1
     for key, price in prices.items():
-        if (n == key or n.startswith(key)) and len(key) > best_len:
-            best, best_len = price, len(key)
+        if not n.startswith(key) or len(key) <= best_len:
+            continue
+        rest = n[len(key):]
+        if rest and key and key[-1].isdigit() and rest.startswith("."):
+            continue  # dotted version bump: a different family, not a snapshot
+        best, best_len = price, len(key)
     return best
 
 
@@ -168,6 +197,12 @@ def extract_model(event: Event) -> str:
                         mm = msg.get("model")
                         if isinstance(mm, str) and mm:
                             return mm
+                    # Responses API stream events nest the Response object.
+                    r = c.get("response")
+                    if isinstance(r, dict):
+                        rm = r.get("model")
+                        if isinstance(rm, str) and rm:
+                            return rm
     req = event.request
     if isinstance(req, dict):
         kwargs = req.get("kwargs")
@@ -240,10 +275,21 @@ def _tokens_from_stream(chunks: list[Any]) -> tuple[int, int] | None:
     # the first partial; for standard streams there is only one, so last==first.
     got: tuple[int, int] | None = None
     for c in chunks:
-        if isinstance(c, dict) and c.get("type") not in ("message_start", "message_delta"):
-            u = _tokens_from_usage(c.get("usage"))
-            if u is not None:
-                got = u
+        if not isinstance(c, dict):
+            continue
+        t = c.get("type")
+        if t in ("message_start", "message_delta"):
+            continue  # anthropic events: handled below
+        u = _tokens_from_usage(c.get("usage"))
+        if u is None and t == "response.completed":
+            # OpenAI Responses API stream (what the Agents SDK records): the
+            # terminal event nests the full Response object, so usage rides at
+            # chunk["response"]["usage"], never top-level.
+            r = c.get("response")
+            if isinstance(r, dict):
+                u = _tokens_from_usage(r.get("usage"))
+        if u is not None:
+            got = u
     if got is not None:
         return got
     # Anthropic event stream.
