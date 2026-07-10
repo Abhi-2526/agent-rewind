@@ -88,3 +88,143 @@ def test_fork_save_as_produces_replayable_trace(recorded, tmp_path):
     with rewind.replay(forked_path, match="ordered"):
         result = agent("task")
     assert result["final"] == "FINAL:patched ending"
+
+
+# -- fork boundary must hold for non-positional matchers (round 2) ----------
+
+
+def _record_distinct(trace_path, reqs):
+    """Record one tool call per request value; returns recorded responses."""
+    import rewind as _r
+
+    @_r.tool(name="t")
+    def t(q):
+        return f"REC:{q}"
+
+    with _r.record(trace_path):
+        for q in reqs:
+            t(q)
+    return trace_path
+
+
+def test_fork_parallel_does_not_serve_beyond_boundary(trace_path):
+    """A pre-fork call whose payload matches a recorded event with seq >= at
+    must go LIVE, not be served that stale post-fork response."""
+    import rewind
+
+    _record_distinct(trace_path, ["a", "b", "c", "d"])  # seq 0..3
+
+    live = []
+
+    @rewind.tool(name="t")
+    def t(q):
+        live.append(q)
+        return f"LIVE:{q}"
+
+    # fork at=2: prefix is {a,b}. Call 'c' first — 'c' is recorded at seq 2
+    # (beyond the boundary), so it must be regenerated live, not served REC:c.
+    with rewind.fork(trace_path, at=2, match="parallel"):
+        out = t("c")
+    assert out == "LIVE:c", f"served stale post-fork response: {out}"
+    assert live == ["c"]
+
+
+def test_fork_parallel_prefix_call_never_goes_live(trace_path):
+    """Serving a prefix event out of order must not push a later in-prefix
+    call to a live (billable) call."""
+    import rewind
+
+    _record_distinct(trace_path, ["a", "b", "c", "d"])  # seq 0..3
+
+    live = []
+
+    @rewind.tool(name="t")
+    def t(q):
+        live.append(q)
+        return f"LIVE:{q}"
+
+    # fork at=2: prefix {a(0), b(1)}. Call 'b' then 'a' — both are in-prefix and
+    # must be served from the trace; neither should go live.
+    with rewind.fork(trace_path, at=2, match="parallel"):
+        r_b = t("b")
+        r_a = t("a")
+    assert r_b == "REC:b" and r_a == "REC:a", (r_b, r_a)
+    assert live == [], f"an in-prefix call went live: {live}"
+
+
+def test_fork_parallel_unmatched_prefix_call_goes_live_not_crash(trace_path):
+    """If the forked agent makes a call that isn't in the prefix, it must go
+    live, not raise DivergenceError."""
+    import rewind
+
+    _record_distinct(trace_path, ["a", "b", "c", "d"])  # seq 0..3
+
+    live = []
+
+    @rewind.tool(name="t")
+    def t(q):
+        live.append(q)
+        return f"LIVE:{q}"
+
+    with rewind.fork(trace_path, at=2, match="parallel"):
+        r_a = t("a")          # in prefix -> served
+        r_new = t("brand-new")  # not in prefix -> must go live, not crash
+    assert r_a == "REC:a"
+    assert r_new == "LIVE:brand-new"
+    assert live == ["brand-new"]
+
+
+def test_fork_fuzzy_does_not_serve_beyond_boundary(trace_path):
+    """Fuzzy fork must not look past the boundary into post-fork events."""
+    import warnings
+    import rewind
+
+    _record_distinct(trace_path, ["alpha", "beta", "gamma", "delta"])  # seq 0..3
+
+    live = []
+
+    @rewind.tool(name="t")
+    def t(q):
+        live.append(q)
+        return f"LIVE:{q}"
+
+    # fork at=1: prefix is just {alpha(0)}. Call 'gamma' (an EXACT match for the
+    # post-fork event seq 2) with a high threshold 'alpha' can't meet: the
+    # boundary must stop fuzzy from reaching seq 2, so the call goes live.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with rewind.fork(trace_path, at=1, match=rewind.FuzzyMatcher(threshold=0.9)):
+            out = t("gamma")
+    assert out == "LIVE:gamma", f"fuzzy served a post-fork event: {out}"
+    assert live == ["gamma"]
+
+
+def test_fork_parallel_live_suffix_seq_does_not_collide_with_prefix(trace_path, tmp_path):
+    """Non-positional fork: a live-suffix call that fires while the cursor still
+    lags the fork boundary must get a seq AT/after the boundary, not one that
+    collides with an as-yet-unconsumed prefix event. Otherwise save_as writes a
+    trace with duplicate/holed seqs that no longer replays."""
+    import rewind
+
+    _record_distinct(trace_path, ["a", "b", "c"])  # seq 0,1,2
+
+    @rewind.tool(name="t")
+    def t(q):
+        return f"LIVE:{q}"
+
+    forked = tmp_path / "forked.rewind"
+    # fork at=3 (prefix {a,b,c}); serve 'a' (seq 0, cursor->1), THEN a brand-new
+    # call 'x' goes live while cursor=1 < boundary=3.
+    with rewind.fork(trace_path, at=3, match="parallel", save_as=forked):
+        assert t("a") == "REC:a"     # served from prefix
+        assert t("x") == "LIVE:x"    # new -> live, cursor still < 3
+
+    saved = rewind.Trace.load(forked)
+    seqs = [e.seq for e in saved.events]
+    assert seqs == [0, 1, 2, 3], f"live-suffix seq collided/holed: {seqs}"
+    assert len(seqs) == len(set(seqs)), f"duplicate seq in saved trace: {seqs}"
+    # and the saved trace is itself replayable from step 0 without a warning
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rewind.Trace.load(forked)

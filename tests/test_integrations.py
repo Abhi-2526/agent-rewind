@@ -453,3 +453,49 @@ def test_raw_response_shim_http_surface():
     assert shim.json()["choices"]
     with pytest.raises(AttributeError, match="replayed by rewind"):
         shim.http_response  # noqa: B018 -- attribute access is the test
+
+
+def test_stream_flag_drift_gives_clear_error_not_keyerror(fake_openai, trace_path):
+    """Recording a non-stream call then replaying a stream=True call under a
+    drift-tolerant matcher must not crash with a bare KeyError; it must
+    explain the stream/non-stream mismatch."""
+    import warnings
+
+    Completions = fake_openai.resources.chat.completions.Completions
+    unpatch = patch_openai()
+    try:
+        client = Completions()
+        with rewind.record(trace_path):
+            client.create(model="m", messages=[])  # NON-stream
+
+        # match="ordered" tolerates payload drift and serves by position, so
+        # the non-stream recording is handed to the stream branch.
+        with pytest.raises(rewind.RewindError) as exc:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                with rewind.replay(trace_path, match="ordered"):
+                    list(client.create(model="m", messages=[], stream=True))
+        assert "stream" in str(exc.value).lower()
+    finally:
+        unpatch()
+
+
+def test_overlapping_patch_consumers_are_refcounted(fake_openai, trace_path):
+    """Two consumers patch; the first unpatch must NOT remove interception
+    while the second is still active (otherwise its replay hits live)."""
+    Completions = fake_openai.resources.chat.completions.Completions
+    unpatch_a = patch_openai()
+    unpatch_b = patch_openai()  # second overlapping consumer
+    try:
+        assert getattr(Completions.create, "__rewind_patched__", False)
+        unpatch_a()  # first consumer done
+        # still patched: consumer B relies on it
+        assert getattr(Completions.create, "__rewind_patched__", False), (
+            "first unpatch removed interception from a still-active consumer"
+        )
+        unpatch_b()  # last consumer done
+        assert not getattr(Completions.create, "__rewind_patched__", False)
+    finally:
+        # idempotent extra calls must not raise or double-restore
+        unpatch_a()
+        unpatch_b()

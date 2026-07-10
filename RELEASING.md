@@ -2,26 +2,20 @@
 
 One-time setup, then a repeatable checklist. Everything is free.
 
-## 1. GitHub (one-time)
+## 1. GitHub (one-time) — DONE
 
-```bash
-cd rewind
-rm -f src/rewind/__init__.py.new        # leftover scratch file
-git init && git add -A && git commit -m "agent-rewind v0.4.0"
-gh repo create rewind --public --source=. --push
-# (or create the repo on github.com and: git remote add origin ... && git push -u origin main)
-```
+The repo lives at https://github.com/Abhi-2526/agent-rewind (pushed from
+this working tree). CI runs automatically on push
+(.github/workflows/ci.yml, py3.10-3.13). Add the badge to README.md once
+the first run is green:
 
-CI runs automatically on push (.github/workflows/ci.yml, py3.10-3.13).
-Add the badge to README.md once the first run is green:
-
-    ![ci](https://github.com/<you>/rewind/actions/workflows/ci.yml/badge.svg)
+    ![ci](https://github.com/Abhi-2526/agent-rewind/actions/workflows/ci.yml/badge.svg)
 
 ## 2. PyPI (one-time)
 
 - Create an account at pypi.org.
 - Recommended: Trusted Publishing (no API tokens). On PyPI: Add a new
-  pending publisher -> GitHub -> repo `<you>/rewind`, workflow
+  pending publisher -> GitHub -> repo `Abhi-2526/agent-rewind`, workflow
   `release.yml`, environment `pypi`. Then a tag push publishes from CI.
 - Manual alternative:
 

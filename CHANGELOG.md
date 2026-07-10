@@ -1,7 +1,441 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+- Feature: `normalize=` hook on `record()`/`replay()`/`fork()` canonicalizes a
+  request's replay **identity** before it is fingerprinted, so an agent that
+  stamps volatile data into prompts (a timestamp, uuid, per-run id, or a
+  framework field like the Agents SDK's random `prompt_cache_key`) still replays
+  under the default `strict` matcher. Pass the SAME function at record and
+  replay; it drops the volatile field from the fingerprint while the stored
+  request keeps its real value. Distinct from `redact=` (cosmetic, record-only,
+  never touches the fingerprint). Verified end-to-end: a timestamped-prompt agent
+  diverges under strict without it and replays fully offline with it.
+- Feature: `patch_thread_pool()` copies the submitting thread's contextvars
+  context into stdlib `concurrent.futures.ThreadPoolExecutor` workers, so
+  decorated/patched calls made in `executor.submit(...)`/`map(...)` are recorded
+  and replayed (previously they ran session-less and only emitted a
+  `ThreadlessCallWarning`). Replay such runs with `match="parallel"` (worker
+  order is nondeterministic). Only needed for RAW stdlib thread pools — asyncio
+  tasks and context-copying frameworks (LangChain's own `ContextThreadPoolExecutor`,
+  verified) already record fine without it.
+- Feature: `patch_openai()` now records **OpenAI Agents SDK streaming**
+  (`Runner.run_streamed`). The SDK streams via
+  `client.responses.with_streaming_response.create(stream=True)` — the raw-SSE
+  path — which rewind previously passed through unrecorded (a streamed agent run
+  recorded ZERO events and went live on replay). rewind now wraps
+  `ResponsesWithStreamingResponse`/`AsyncResponsesWithStreamingResponse` and taps
+  the stream at the `api_response.parse()` boundary the SDK consumes, reusing the
+  ordinary streaming record/replay machinery. Records under
+  `openai.responses.create` (same fingerprint as `create(stream=True)`), so a run
+  records and replays fully offline. Verified end-to-end against the real
+  unmodified `Agent`/`Runner`. `ReplayStream`/`AsyncReplayStream` are now proper
+  self-iterators (`__next__`/`__anext__`), since the SDK's stream wrapper calls
+  `__anext__` on the object directly rather than via `__aiter__`.
+- Fix: recorded errors now replay as an exception **catchable as the original
+  provider class**, not only as `ReplayedError`. An agent that recovers from a
+  transient error — `try: create(...) except openai.RateLimitError: retry()` —
+  previously diverged on replay: rewind raised `ReplayedError`, the `except`
+  clause missed it, and the run crashed instead of recovering. Now the error
+  record also stores the class `module`/`qualname` and commonly-inspected scalar
+  attributes (`status_code`, `code`, `param`, `request_id`, `retry_after`,
+  `body`); on replay rewind resolves the class and raises an instance that
+  subclasses **both** it and `ReplayedError`, with those attributes
+  reconstructed and the original `__init__` bypassed (it may need a live HTTP
+  response). So `except ProviderError` catches it and the recorded recovery
+  reproduces offline — verified through LangChain (openai `InternalServerError`)
+  and pydantic-ai + Claude (anthropic `OverloadedError`, which pydantic-ai now
+  re-wraps into `ModelHTTPError` on replay exactly as at record). Falls back to a
+  plain `ReplayedError` when the class can't be resolved (old traces, or a
+  renamed/uninstalled class), so `except ReplayedError` keeps working.
+- Fix: `patch_anthropic()` now also intercepts the **beta Messages namespace**
+  (`client.beta.messages.create`, sync + async, streaming and not, plus the
+  `with_raw_response` wrapper). pydantic-ai and other frameworks call
+  `beta.messages.create` BY DEFAULT, not `messages.create` — it reaches the
+  network on a separate path, so before this a real Claude agent recorded ZERO
+  events and every call went live on replay (offline replay was impossible).
+  Recorded under `anthropic.beta.messages.create`; revives the `BetaMessage` via
+  the SDK's lenient `construct_type` and records with `exclude_unset`. Found by
+  driving a real pydantic-ai + Claude agent offline. Anthropic revival in
+  general now goes through `construct_type` too (same cross-version robustness as
+  the openai fix below).
+- Fix: openai record/replay is now robust across SDK versions. rewind revived
+  recorded openai JSON with strict `model_validate`, but the SDK builds its own
+  objects from HTTP bodies *leniently* (`construct_type`). openai 2.45 typed
+  `usage.input_tokens_details.cache_write_tokens` as a *required* int the API can
+  omit, so the live object held `None`, rewind recorded `None`, and strict
+  revival then rejected it — revival raised, rewind degraded to the raw dict, and
+  real frameworks crashed on `response.usage`. All openai revival now goes
+  through the SDK's own `construct_type` (falling back to `model_validate`, then
+  the raw dict), matching how the SDK parses responses. Found by driving the real
+  **OpenAI Agents SDK** offline; without it every Responses-API agent replay
+  crashed on openai>=2.45.
+- Fix: non-streaming openai Responses calls are now recorded with `exclude_unset`
+  (only the fields the API actually sent), like the streaming path already did.
+  A full `model_dump()` materialized SDK-declared-but-unsent fields (e.g.
+  `function_call.namespace=null`, `caller`); on replay `construct_type` marked
+  those phantom fields "set", so a MULTI-TURN agent re-serialized them into the
+  next request and the run diverged under the default strict matcher. With
+  exclude_unset recording, a real multi-turn OpenAI Agents SDK run now records
+  live and replays fully offline (zero sockets) under strict matching.
+- Fix: `patch_openai()` now also intercepts the OpenAI **Responses API**
+  (`client.responses.create` / `.parse` / `.stream(...)`, sync and async,
+  streaming and not, including the `with_raw_response` wrapper on both
+  `create` and `parse`). It reaches the network by a different path than
+  `chat.completions.create`, and the OpenAI Agents SDK (>=0.18) uses it BY
+  DEFAULT (`_use_responses_by_default=True`) — so an agent built on the
+  Responses API previously went live during record (recording zero events) and
+  hit the network again on replay, crashing offline. The `responses.stream(...)`
+  helper is `partial(self.create, stream=True)` under the hood, so it is covered
+  transitively by the create patch (raw events plus `get_final_response()`
+  replay offline). The `responses` submodule is imported lazily inside the
+  patch (it is not auto-imported by `import openai`), and revival is best-effort
+  via the SDK's own `Response.model_validate` / `parse_response`, degrading to
+  the recorded dict on any version mismatch — mirroring the chat-completions
+  patch.
+- Fix: `client.messages.with_raw_response.create(...)` on the Anthropic client
+  now records and replays offline, and `with_streaming_response.create(...)` is
+  passed through with a warning. The Anthropic SDK is Stainless-generated with
+  the same `X-Stainless-Raw-Response` header as OpenAI, and frameworks
+  (`langchain_anthropic`) call the raw wrapper then `.parse()` it — but
+  `patch_anthropic` handled neither header, so it recorded the raw
+  `LegacyAPIResponse`'s repr (dropping the message) and crashed replay's
+  `.parse()` with `AttributeError`. The create/async-create patches now mirror
+  the OpenAI create patch's raw-response handling.
+- Fix: `client.chat.completions.with_raw_response.parse(...)` now records and
+  replays offline. This is exactly how `langchain_openai` (and thus LangGraph's
+  `create_react_agent`) does structured output in chat-completions mode:
+  `raw = ...with_raw_response.parse(**payload); response = raw.parse()`. The
+  `create` patch honored the raw-response marker (recording the *parsed*
+  completion and serving a `RawResponseShim` on replay), but the `parse` patch
+  did not — so at record time it captured only the un-serializable
+  `LegacyAPIResponse`'s repr (dropping the parsed payload), and on replay it
+  returned a bare dict whose `.parse()` raised `AttributeError`, crashing every
+  offline replay of a structured-output agent. The `parse`/async-`parse` patches
+  now mirror `create`: unwrap and record `raw.parse()`, return the genuine raw
+  object live, and wrap the revived typed model in a `RawResponseShim` on replay.
+- Fix: `client.chat.completions.with_streaming_response.parse(...)` (the raw-SSE
+  variant, `X-Stainless-Raw-Response: stream`) is now passed straight through
+  with a warning instead of recording the un-serializable streaming response's
+  repr as a bogus event — the same guard `create` already had for
+  `with_streaming_response.create(...)`. Surfaced while fixing the
+  `with_raw_response.parse()` bug above: `parse` handled neither raw-response
+  header that `create` handled.
+- Fix: the pytest plugin gives each parametrization of a `rewind_trace`-marked
+  test a *distinct* golden-trace filename again. The per-param suffix derived
+  from `callspec.id` by replacing `/` and `\` with `_`, which is lossy —
+  `dir/file` and `dir_file` both mapped to `…[dir_file].rewind`, so under
+  `--rewind-record` one param silently clobbered the other's golden and it then
+  diverged on replay. The id is now percent-escaped (injective), so distinct
+  params never collide while ordinary ids like `us-east-1` stay readable.
+- Fix: the curses TUI stepper's expanded detail pane no longer crashes on a
+  foreign/hand-edited trace whose `duration_ms` is non-numeric. It formatted the
+  field directly (`f"{ev.duration_ms:.1f}ms"`), which raised on a string; it now
+  routes through the same `_ms` coercion the line viewer uses, matching the
+  viewer's tolerance of wrong-typed display-only fields.
+- Fix: a `--price` / `account(prices=…)` override keyed by a provider-prefixed
+  or `@date`-tagged model name (e.g. `openai/gpt-4o`, exactly what `rewind
+  stats` displays and tells you to copy) is now applied. Override keys were
+  stored verbatim while lookup normalized the event model, so a prefixed key
+  could never match and a stale built-in price silently won. Override keys are
+  now normalized the same way the event model is.
+- Docs: documented a known limitation — a redactor that RETURNS a dict whose
+  sole key is one of rewind's internal byte-marker sentinels
+  (`__bytes_utf8__`/`__bytes_hex__`/`__rewind_literal__`) will have it revived to
+  `bytes` on replay. Redactor output is re-canonicalized without escaping (so a
+  genuine bytes value the redactor keeps isn't double-escaped), which cannot
+  distinguish a fresh redactor-introduced marker-shaped dict from a real marker.
+- Fix: `Trace.load` → `dump` is idempotent for header `meta` again. `header()`
+  re-canonicalized `meta` with escaping on every dump, so a marker-shaped or
+  bytes-derived meta sub-dict gained another `__rewind_literal__` wrapper each
+  save — the header drifted structurally and grew without bound across
+  load/dump cycles (e.g. repeated `fork` saves). Header meta is now canonicalized
+  with escaping disabled: meta is never revived (`from_jsonable` applies only to
+  event responses), so escaping it was pointless there and non-idempotent.
+- Fix: a `bytes` response recorded WITH a redactor set (even an identity
+  redactor) is no longer corrupted. Redaction re-canonicalizes the redactor's
+  output through `to_jsonable`, which runs a second time over data the first
+  pass already turned into a bytes marker; `to_jsonable` is not idempotent on
+  its own markers, so the second pass ESCAPED the marker (as if it were a
+  colliding user dict) and the bytes replayed as a marker dict. The
+  re-canonicalization pass now runs with escaping disabled (`_escape=False`) —
+  the first pass already escaped genuine user collisions.
+- Fix: token accounting for OpenAI-compatible streams that emit CUMULATIVE
+  per-chunk usage (vLLM/SGLang `continuous_usage_stats`) now takes the LAST
+  usage-bearing chunk (final totals) instead of the first, which undercounted
+  output tokens and cost. Standard OpenAI streams (usage only on the trailing
+  chunk) and the Anthropic split-usage path are unaffected.
+- Fix: a `rewind` session opened while an outer patched-provider call is live
+  (e.g. a rewind-backed cache installed as an httpx transport under a client
+  that is itself being recorded) no longer inherits the outer call's provider
+  depth. Session entry now resets `_provider_depth` to 0 (restored on exit), so
+  the inner session intercepts its own provider calls instead of mistaking them
+  for already-captured nested ones — which had made an inner replay go live
+  (serving wrong data) or an inner record silently drop the event.
+- Fix: a tool/LLM value that is a dict whose SOLE key equals an internal bytes
+  marker (`{"__bytes_utf8__": "..."}` / `{"__bytes_hex__": "..."}`) now
+  round-trips as that dict instead of being silently revived to `bytes` on
+  replay. `to_jsonable` escapes such a collision (wrapping it under
+  `__rewind_literal__`) and `from_jsonable` unwraps it; genuine `bytes` (which
+  come from the bytes branch, not the dict branch) are untouched, so the two are
+  now unambiguous. Round-trips are idempotent even for nested/self-referential
+  marker shapes.
+- Fix: decorating a `functools.partial` or a callable class instance (neither
+  has `__name__`/`__qualname__`) no longer embeds a per-process memory address
+  in the call's `Event.name` and fingerprint. The name fell back to `repr(fn)`,
+  whose address differs across interpreters, so a valid record-now/replay-later
+  run silently diverged; the fallback name is now address-normalized (matching
+  how `to_jsonable` treats every other repr), so `rewind.tool(partial(fn, x))`
+  and `rewind.llm(SomeClient())` replay across processes.
+- Fix: a redactor's RETURN value is now re-canonicalized through `to_jsonable`.
+  A redactor that returned a non-JSON-native value (bytes it wants to keep, a
+  pydantic model, a set) had it written via json's `default=repr` — silently,
+  with no `LossySerializationWarning` and no lossless marker — so strict replay
+  served a bare repr string instead of the structured response. Redactor output
+  now goes through the same fidelity ladder and record-time warning as any other
+  recorded value.
+- Fix: a stream that OPENS successfully but raises on its FIRST chunk (zero
+  chunks consumed) now replays by opening the stream and raising DURING
+  iteration, matching what the agent saw. It was misclassified as a create-time
+  error (the finalize branch keyed on emptiness alone) and replayed at the
+  `create()` call site, moving the exception and escaping an agent that guards
+  only its consumption loop. Finalize now distinguishes a create-time failure
+  (`at_open=True`, `create()` itself raised) from a post-open iteration failure.
+- Fix: a reused `ParallelMatcher` instance no longer leaks state between
+  sessions. `replay(match=ParallelMatcher())` is documented, and holding one
+  instance across two replays made the second (byte-identical) run spuriously
+  `DivergenceError` — its `consumed` set still held the first run's events. A
+  matcher's per-session state is now cleared at session entry via an optional
+  `reset()` hook (the stateless strict/ordered/fuzzy matchers already reused
+  fine; the common `match="parallel"` string form was never affected because it
+  mints a fresh matcher each time).
+- Fix: a `set`/`frozenset` in a request no longer causes spurious cross-process
+  replay divergence. `to_jsonable` now canonicalizes sets to a **sorted list**
+  (mirroring tuple → list) instead of degrading them to a `{"__repr__": "{…}"}`
+  marker. A set's repr order derives from element hashes, and CPython randomizes
+  string/bytes hashing per process (`PYTHONHASHSEED`), so the same set fingered
+  differently in each fresh interpreter — a valid record-now/replay-later run
+  spuriously `DivergenceError`ed at the first offending step under
+  `match="strict"`/`"parallel"`. Sets of ints happened to be stable (ints aren't
+  hash-randomized); sets of strings were not. Fingerprints are now
+  process-independent. The same fix covers non-string dict **keys**: a
+  `frozenset` key (hash-ordered `str()`) or a custom-object key (whose `str()`
+  embeds a per-process memory address) now stringifies through the same
+  canonicalization (sets → sorted list, objects → address-normalized marker),
+  so they no longer leak hash order / addresses into the fingerprint. And it
+  covers set fields **inside a pydantic model**: `model_dump(mode="json")`
+  flattens a `set`/`frozenset` field to a *hash-ordered* list before
+  `to_jsonable` sees it (so the set branch never ran and the fingerprint was
+  process-unstable) — the set order is now re-derived from a parallel
+  `mode="python")` dump and sorted, while non-set scalar fields (`AnyUrl`,
+  `datetime`, `enum`, …) keep their clean json form.
+- Fix: `Trace.load` validates that `kind`/`name`/`fingerprint` are strings
+  (they drive matching); a non-string one now raises `TraceFormatError` at load
+  rather than crashing `render_text`/`rewind show`/`diff` with a raw `TypeError`
+  downstream.
+- Fix: the `rewind` CLI viewer tolerates a foreign/hand-edited trace whose
+  display-only fields are the wrong type — a non-numeric `ts`, `duration_ms`, or
+  header `created_at` now renders as `??`/`0.0` instead of crashing with a raw
+  traceback (these fields don't affect replay, so the trace stays loadable).
+- Fix: `ScriptedLLM` now raises a scripted exception CLASS (not just an
+  instance) instead of silently constructing and returning it, and calls a
+  scripted callable with the request as keyword args (`item(**request)`),
+  matching the documented "called with the request kwargs".
+- Fix: `auto_patch()`/`patch_*()` roll back already-installed patches if a
+  later patcher fails unexpectedly (e.g. SDK layout drift raising a non-
+  `ImportError`), and validate all provider names before installing any, so a
+  partial failure can't leak patches with no returned `unpatch()`.
+- Fix: `diff` rendering selects an event's outcome with `error if error is not
+  None else response` (matching the identity/comparison logic), so a
+  falsy-but-present error can't disagree between the diff verdict and its render.
+- Fix: streamed chunks are recorded with `model_dump(exclude_unset=True)`, so a
+  revived chunk keeps its sparse `model_fields_set`. Previously a full dump
+  marked every field "set", so an arguments-only tool-call delta revived with
+  `type=None` marked set and corrupted the SDK's stream accumulator — OpenAI's
+  `client.chat.completions.stream(...)` with tool calls recorded fine but
+  crashed on replay (`assert new_tool.type == "function"`). Now replays cleanly.
+- Fix: `Trace.load` degrades two more corrupt inputs to `TraceFormatError`
+  instead of a raw exception: a non-integer `seq` (a JSON string/null, which
+  crashed the seq sort with a bare `TypeError`) and a binary / non-UTF-8 file
+  (a bare `UnicodeDecodeError`).
+- Fix: the pytest plugin gives each parametrization its OWN trace file
+  (`golden[param].rewind`). A single shared path meant last-writer-wins under
+  `--rewind-record` (an all-green record run) followed by all-but-last params
+  diverging on replay.
+- Fix: a `rewind_trace` test that fails on replay (e.g. `DivergenceError`) no
+  longer also emits a spurious `UnconsumedEventsWarning` about the expected
+  short read — pytest doesn't propagate the test's exception through the
+  fixture, so the plugin now suppresses that warning when the test failed.
+- Fix: provider auto-patch re-entrancy. When two providers are patched and one
+  wraps the other (`litellm.completion(model="gpt-4o")` internally calling the
+  OpenAI SDK), the single logical call is now recorded ONCE, not twice — no more
+  doubled `account()` cost or an orphaned nested event (`UnconsumedEventsWarning`)
+  on replay. Decorator nesting (a `@rewind.tool` that calls a `@rewind.llm`) is
+  unaffected: those are distinct ops and still both record.
+- Fix: a stream that raises AFTER yielding chunks now records the consumed
+  chunks AND the error, and replay re-yields those chunks then raises at the
+  same point — instead of dropping the chunks and raising immediately (which
+  diverged from what the agent actually saw). A stream that fails before any
+  chunk still raises at stream-open, matching the live create-time failure.
+- Fix: non-finite floats (`NaN`/`Infinity`/`-Infinity`) are recorded as a repr
+  marker (with a `LossySerializationWarning`) rather than a bare `NaN`/`Infinity`
+  token, which is invalid JSON — strict parsers (node's `JSON.parse`) rejected
+  it and `jq` silently corrupted `NaN` to `null`. The trace stays valid,
+  git-diffable JSON-lines.
+- Fix: a dict whose distinct keys collapse to the same JSON string key (e.g.
+  `{1: "a", "1": "b"}`) now emits a `LossySerializationWarning` instead of
+  silently dropping one entry.
+- A decorated/patched call made in a raw thread (`threading.Thread` /
+  `ThreadPoolExecutor`) — whose contextvars context has no session — now emits a
+  one-time `ThreadlessCallWarning` when a session is active elsewhere in the
+  process, so a silently-unrecorded call no longer leaves a mysteriously
+  incomplete trace. Propagate the context (`contextvars.copy_context().run(fn)`,
+  or `asyncio.to_thread`) to capture it.
+- `Trace.load` warns when event seqs are non-contiguous (a gap) — the
+  signature of a concurrent run that crashed mid-flight — instead of silently
+  loading a trace that desyncs positional (`strict`/`ordered`) replay.
+- Fix: a fork with a non-positional matcher (`match="parallel"|"fuzzy"`) mints
+  live-suffix event seqs from a dedicated counter at the fork boundary, so a
+  live call that fires while the prefix cursor still lags the boundary can no
+  longer collide with an unconsumed prefix event (which corrupted a `save_as`
+  trace with duplicate/holed seqs).
+- Cost + token accounting: `rewind stats` now prints a per-model token and
+  estimated-cost table (tokens are exact, summed from recorded `usage`; cost
+  is a best-effort estimate from a built-in, overridable price table).
+  `--price MODEL=IN/OUT`, `--prices-file PATH`, and `--no-cost` override or
+  suppress pricing; usage-less calls (usage-less streams, errors) are reported
+  as unknown, never silently zero. Native Anthropic prompt-cache tokens
+  (`cache_read_input_tokens`/`cache_creation_input_tokens`) are summed into
+  input — but only when the base came from Anthropic's `input_tokens` key;
+  usage already normalized to `prompt_tokens` (OpenAI, or litellm which folds
+  the cache into `prompt_tokens`) is left untouched so cache tokens are never
+  double-counted. The total reads `n/a`/`…+` rather than a definitive `$0.00`
+  when models are unpriced. Exposed programmatically as `rewind.account(trace)`
+  → `Accounting` (with `ModelUsage`/`ModelPrice`/`DEFAULT_PRICES`).
+- Full-screen TUI stepper: `rewind show --tui` (and `-i` auto-upgrades on a
+  real terminal) opens a two-pane curses browser — scrollable event list plus
+  request/response detail — with `j`/`k` navigation, `g`/`G`, paging, `/` to
+  filter, `enter` to expand, `q` to quit. Stdlib-only; degrades gracefully to
+  the line stepper when curses/TTY is unavailable (`--no-tui` forces it).
+- `patch_openai()` now also covers the call paths it previously missed:
+  - `chat.completions.parse(...)` (structured output, sync + async) is
+    intercepted and recorded under `openai.chat.completions.parse`; replay
+    rehydrates the typed `.choices[].message.parsed` via the SDK's own parser
+    (best-effort, degrading to the recorded dict). Tool-less parses revive the
+    typed model too — the SDK's parser is handed an empty tool list rather than
+    `None`, which newer openai rejects.
+  - the `chat.completions.stream(...)` context-manager helper now records and
+    replays offline: the stream stand-ins expose the `.response` the SDK's
+    `ChatCompletionStream` reads, so iteration, `get_final_completion()`, and
+    early-abort all work (sync + async).
+  - `with_streaming_response.create(...)` (raw SSE) can't be recorded
+    faithfully, so it now emits a one-time `LossySerializationWarning` and
+    passes through to the live API instead of recording a broken repr.
+  All paths are guarded by attribute existence, so `patch_openai()` is still a
+  clean no-op on SDKs that predate `parse`/`stream`.
+- `patch_mcp()`: record/replay Model Context Protocol tool-server calls on
+  `mcp.ClientSession` — `call_tool` (a `tool` event), `list_tools` (`tool`),
+  and `read_resource` (`memory`). A `CallToolResult(isError=True)` is recorded
+  as a normal response and revived on replay (not mapped to an error, so it
+  never raises on replay); a raised `McpError` records and replays as a
+  `ReplayedError`. Positional and keyword calls fingerprint identically;
+  runtime-only kwargs (`read_timeout_seconds`, `progress_callback`) are
+  forwarded but not recorded. Registered in `auto_patch()`/`patched("mcp")`,
+  refcounted. New optional extra `agent-rewind[mcp]`.
+- `patch_anthropic()`: auto-patch the Anthropic Messages API — `Messages.create`
+  / `AsyncMessages.create` (non-stream and `stream=True`) plus the
+  `messages.stream(...)` context-manager helper (sync + async). Recorded under
+  `anthropic.messages.create` / `anthropic.messages.stream`; replay revives
+  `anthropic.types.Message` and the raw `Raw*StreamEvent` chunks (best-effort,
+  degrading to the recorded dict). `messages.stream()` captures
+  `get_final_message()` via a terminal marker, so `text_stream` and the final
+  message both replay offline; an aborted stream replays its partial text and
+  raises a clear error on `get_final_message()`. Registered in `auto_patch()`
+  and `patched("anthropic")`, refcounted like the other patchers.
+- Concurrency: synchronous recorded calls no longer hold the session lock
+  across the live call. A slow `@rewind.tool` bridged onto an event loop
+  (`asyncio.to_thread`) no longer stalls the loop or serializes other
+  recorded calls; the lock is held only to reserve the call-start seq and to
+  append the finished event (matching the async path). Ordering is unchanged
+  (seqs are call-start; `Trace.load` re-sorts by seq).
+
 ## 0.4.0 (unreleased)
 
+- Configurable matchers: `replay(..., match=FuzzyMatcher(threshold=0.8,
+  window=16))` — `match=` accepts a `Matcher` instance alongside the
+  strategy names, and `Matcher`/`StrictMatcher`/`OrderedMatcher`/
+  `FuzzyMatcher`/`ParallelMatcher` are exported from `rewind`.
+- CLI: missing/corrupt trace files (and directories) print a one-line
+  `rewind: error: ...` and exit 2 instead of dumping a traceback;
+  `rewind show` aligns the name column for `memory` events.
+- Typing: `mypy --strict` clean; the wheel ships `py.typed`.
+- Fix: replay identity (fingerprint) is now computed over the un-redacted
+  request, so a `redact=` that scrubs request payloads no longer makes the
+  trace fail strict/parallel replay. The redactor also sees recorded error
+  dicts, so secrets in exception messages can be scrubbed.
+- Fix: stable fingerprints for non-JSON-able arguments — memory addresses
+  in the `repr` fallback (`<Agent object at 0x…>`) are stripped, so
+  replaying an unchanged program from a fresh process no longer diverges
+  (e.g. `@rewind.tool` on an instance method).
+- Fix: `to_jsonable` breaks self-referential structures with a `__cycle__`
+  marker instead of raising `RecursionError` and killing the live run.
+- Fix: pydantic models are recorded via `model_dump(mode="json")`, so a field
+  that is a pydantic-native non-JSON type (an `AnyUrl`, `datetime`, `enum`)
+  serializes to its JSON primitive and round-trips on replay instead of
+  degrading to a lossy `repr`. This is what let an mcp `read_resource` result
+  (`contents[].uri` is an `AnyUrl`) revive back into a real `ReadResourceResult`
+  rather than a raw dict.
+- Fix: a cancelled async call (`asyncio.CancelledError`) records its
+  reserved seq instead of leaving a hole that desynced positional replay.
+- Fix: `record(meta=...)` no longer crashes on a non-JSON-able meta value
+  (degrades to `repr`, matching event serialization).
+- Fix: `require_full_consumption=True` no longer masks an in-flight
+  exception (e.g. `DivergenceError`) with its `AssertionError` from the
+  `finally` block.
+- Fix: `Trace.load` raises `TraceFormatError` (not a raw `AttributeError`/
+  `TypeError`) on a valid-JSON-but-not-an-object event line or a
+  non-integer format version.
+- Fix: `replay(break_at=K)` validates `K` against the trace length instead
+  of silently never firing.
+- Fix: under `match="ordered"`/`"fuzzy"`, replaying a `stream=True` call
+  against a non-streaming recording now raises a clear `DivergenceError`
+  explaining the stream/non-stream drift, instead of a bare `KeyError`.
+- Fix: `record(meta=...)` tolerates non-string dict keys (routed through
+  the same fidelity ladder as events).
+- Fix: the `repr` address-stripping is anchored to CPython's `" at 0x…>"`
+  form, so a custom `__repr__` carrying meaningful hex is not collapsed.
+- Fix: `Trace.load` raises `TraceFormatError` on a scalar (non-object)
+  header line instead of a raw `TypeError`.
+- Fix: passing a matcher *class* (`match=StrictMatcher`) instead of an
+  instance raises a clear `TypeError` up front.
+- pytest plugin: a `rewind_trace`-marked test that forgets the
+  `rewind_session` fixture now fails loudly instead of silently running
+  live; `--rewind-record` records into a temp file and promotes it
+  atomically only if the test passes, so a failed re-record can no longer
+  clobber a good golden trace.
+- Fix (critical): `fork(at=K, match="parallel"|"fuzzy")` no longer crosses
+  the fork boundary — it could serve a stale post-`K` response, push an
+  in-prefix call to a live (billable) call, or crash with `DivergenceError`
+  instead of going live. Non-positional matchers now serve only from the
+  `[0, K)` prefix and go live on a miss.
+- Fix: `bytes` results now round-trip through replay (revived from their
+  `__bytes_utf8__`/`__bytes_hex__` marker), instead of arriving as a dict.
+- `fork(..., redact=...)` / `replay(..., redact=...)`: the redactor now also
+  scrubs the live events a fork records for its suffix (and any live tail),
+  so secrets in a forked run's fresh calls are redacted the same as the
+  recorded prefix — closing a leak where `redact=` only covered replay.
+- Fix: overlapping `patch_openai()`/`patch_litellm()` consumers are now
+  reference-counted per target, so the *first* `unpatch()` no longer rips
+  interception out from under a second consumer still recording/replaying;
+  the original is restored only when the last consumer unpatches.
+- Fix: `to_jsonable` caps recursion depth (marker instead of `RecursionError`)
+  so a pathologically deep but finite payload can't crash recording.
+- Fix: the CLI tolerates a redactor-reshaped error dict and a non-finite
+  timestamp instead of crashing with `KeyError`/`OverflowError`.
+- pytest plugin: its tests no longer double-register the plugin when the
+  package is installed (so `pip install -e .[dev] && pytest` passes).
+- Docs: clarified that raw OS threads need `contextvars.copy_context()` to
+  see the session (asyncio and `asyncio.to_thread` propagate it).
 - Fix: concurrent async calls are flushed to disk in completion order but
   carry call-start seqs; `Trace.load` (and `Session.close`) now re-sort
   by seq, so a healthy concurrent run no longer fails strict replay.
@@ -51,7 +485,7 @@
   `diff_traces`), plus strict-vs-fuzzy handling of a tampered replay
   input.
 
-## 0.3.0 (unreleased)
+## 0.3.0 (internal, never published)
 
 - `@rewind.memory`: third event kind for external state reads (vector
   stores, Redis). Kind is a hard replay boundary; `rewind stats` reports

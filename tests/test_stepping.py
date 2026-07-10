@@ -50,14 +50,22 @@ def test_break_at_pauses_mid_flight(trace_path, monkeypatch):
     assert result["final"] == "FINAL:done"
 
 
-def test_break_at_no_match_never_fires(trace_path, monkeypatch):
-    _record(trace_path)
-    backend = Backend(NeverCalled())
-    agent = make_agent(backend)
+def test_break_at_valid_but_unreached_step_never_fires(trace_path, monkeypatch):
+    """A breakpoint at an in-range step the run never reaches stays silent."""
+    import warnings
+
+    _record(trace_path)  # 5 events (steps 0..4)
+
+    @rewind.llm(name="agent.llm")
+    def call_llm(**request):
+        return NeverCalled().complete(**request)
 
     def boom(*a, **k):
-        raise AssertionError("breakpoint fired for a step that never happens")
+        raise AssertionError("breakpoint fired for an unreached step")
 
     monkeypatch.setattr(sys, "breakpointhook", boom)
-    with rewind.replay(trace_path, break_at=99):
-        agent("task")
+    # Break at step 4, but make only the first call: step 4 is never served.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with rewind.replay(trace_path, break_at=4):
+            call_llm(prompt="task")  # serves step 0 only

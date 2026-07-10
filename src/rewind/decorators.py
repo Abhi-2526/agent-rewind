@@ -13,12 +13,13 @@ import inspect
 from typing import Any, Callable, TypeVar, overload
 
 from .session import intercept, intercept_async
+from .trace import stable_callable_name
 
 F = TypeVar("F", bound=Callable[..., Any])
 
 
 def _make_wrapper(fn: Callable[..., Any], kind: str, name: str | None) -> Callable[..., Any]:
-    call_name = name or getattr(fn, "__qualname__", getattr(fn, "__name__", repr(fn)))
+    call_name: str = name or stable_callable_name(fn)
 
     if inspect.iscoroutinefunction(fn):
 

@@ -150,3 +150,56 @@ def test_fuzzy_threshold_validation():
         FuzzyMatcher(threshold=0.0)
     with pytest.raises(ValueError):
         FuzzyMatcher(threshold=1.5)
+
+
+# -- configured matcher instances (public API) ------------------------------
+
+
+def test_matcher_classes_are_exported():
+    """The strategy classes are public API, importable from rewind itself."""
+    for name in ("Matcher", "StrictMatcher", "OrderedMatcher", "FuzzyMatcher",
+                 "ParallelMatcher"):
+        assert hasattr(rewind, name), f"rewind.{name} missing"
+        assert name in rewind.__all__
+
+
+def test_replay_accepts_configured_matcher_instance(recorded):
+    """match= takes a Matcher instance, so the fuzzy threshold is tunable."""
+    from rewind import FuzzyMatcher
+
+    backend = Backend(NeverCalled())
+    agent = make_agent(backend)
+
+    # A reworded prompt that the default threshold (0.6) would accept...
+    with pytest.raises(rewind.DivergenceError, match="similar enough"):
+        with rewind.replay(recorded, match=FuzzyMatcher(threshold=0.99)):
+            agent("what is the weather in paris right now")
+
+    # ...still replays when the caller explicitly relaxes the threshold.
+    with pytest.warns(FuzzyMatchWarning):
+        with rewind.replay(recorded, match=FuzzyMatcher(threshold=0.3)):
+            result = agent("weather, paris, today, please")
+    assert result["final"] == "FINAL:sunny, 24C"
+
+
+def test_fork_accepts_configured_matcher_instance(recorded):
+    from rewind import FuzzyMatcher
+
+    backend = Backend(NeverCalled())
+    agent = make_agent(backend)
+    with pytest.warns(FuzzyMatchWarning):
+        with rewind.fork(recorded, at=3, match=FuzzyMatcher(threshold=0.3)):
+            result = agent("weather, paris, today, please")
+    assert result["final"] == "FINAL:sunny, 24C"
+
+
+def test_replay_rejects_matcher_class_passed_instead_of_instance():
+    """Passing the class (StrictMatcher) instead of an instance must fail
+    with a clear error, not a cryptic TypeError deep inside replay."""
+    import pytest as _pytest
+
+    from rewind import StrictMatcher
+    from rewind.matching import get_matcher
+
+    with _pytest.raises(TypeError, match="instance"):
+        get_matcher(StrictMatcher)  # forgot the ()

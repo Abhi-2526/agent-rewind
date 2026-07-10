@@ -74,6 +74,8 @@ def _expect_event(cursor: int, kind: str, name: str, request: Any, trace: Trace)
 class StrictMatcher:
     """Fingerprint-exact positional matching. The CI-grade guarantee."""
 
+    positional = True
+
     def match(
         self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
     ) -> Event:
@@ -90,6 +92,8 @@ class StrictMatcher:
 
 class OrderedMatcher:
     """Positional matching that tolerates payload drift (with a warning)."""
+
+    positional = True
 
     def match(
         self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
@@ -123,11 +127,55 @@ class FuzzyMatcher:
       different calls, which is a lie.
     """
 
+    positional = False
+
     def __init__(self, threshold: float = 0.6, window: int = 8) -> None:
         if not 0.0 < threshold <= 1.0:
             raise ValueError("threshold must be in (0, 1]")
         self.threshold = threshold
         self.window = window
+
+    def serve_prefix(
+        self, cursor: int, kind: str, name: str, fp: str, request: Any,
+        trace: Trace, limit: int,
+    ) -> "Event | None":
+        """Fork-bounded serve: match only within the [cursor, limit) prefix
+        window; return None (meaning 'go live') when nothing qualifies, rather
+        than raising -- past the fork boundary a miss is expected, not drift."""
+        window_end = min(cursor + self.window, limit)
+        best: Event | None = None
+        best_sim = 0.0
+        for ev in trace.events[cursor:window_end]:
+            if ev.kind != kind or ev.name != name:
+                continue
+            if ev.fingerprint == fp:
+                best, best_sim = ev, 1.0
+                break
+            sim = similarity(ev.request, request)
+            if sim > best_sim:
+                best, best_sim = ev, sim
+        if best is None or best_sim < self.threshold:
+            return None
+        self._warn_on_serve(cursor, best, best_sim, kind, name)
+        return best
+
+    def _warn_on_serve(
+        self, cursor: int, best: Event, best_sim: float, kind: str, name: str
+    ) -> None:
+        if best.seq != cursor:
+            warnings.warn(
+                f"fuzzy match skipped {best.seq - cursor} recorded event(s) "
+                f"(steps {cursor}..{best.seq - 1}) to serve step {best.seq}.",
+                FuzzyMatchWarning,
+                stacklevel=5,
+            )
+        elif best_sim < 1.0:
+            warnings.warn(
+                f"step {best.seq}: served approximate match for {kind} "
+                f"'{name}' (similarity={best_sim:.2f}).",
+                FuzzyMatchWarning,
+                stacklevel=5,
+            )
 
     def match(
         self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
@@ -194,8 +242,33 @@ class ParallelMatcher:
       events FIFO by seq, so replay stays deterministic even then.
     """
 
+    positional = False
+
     def __init__(self) -> None:
         self.consumed: set[int] = set()
+
+    def reset(self) -> None:
+        """Clear per-replay state so a REUSED instance starts each session
+        fresh. A matcher instance may be passed to more than one `replay()`
+        (the documented `replay(match=ParallelMatcher())` pattern); without this
+        the leftover `consumed` set would make an identical re-replay diverge.
+        The session calls this at entry; stateless matchers don't need it."""
+        self.consumed = set()
+
+    def serve_prefix(
+        self, cursor: int, kind: str, name: str, fp: str, request: Any,
+        trace: Trace, limit: int,
+    ) -> "Event | None":
+        """Fork-bounded serve: match by identity only within [0, limit) and
+        only among unconsumed events; return None ('go live') on a miss rather
+        than raising -- beyond the fork boundary a miss is expected."""
+        for ev in trace.events[:limit]:
+            if ev.seq in self.consumed:
+                continue
+            if ev.fingerprint == fp:
+                self.consumed.add(ev.seq)
+                return ev
+        return None
 
     def match(
         self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
@@ -229,10 +302,27 @@ _REGISTRY: dict[str, type] = {
 }
 
 
-def get_matcher(name: str) -> Matcher:
+def get_matcher(match: "str | Matcher") -> Matcher:
+    """Resolve a strategy name -- or pass a configured Matcher instance through.
+
+    `replay(path, match=FuzzyMatcher(threshold=0.8, window=16))` is how the
+    fuzzy knobs (or a fully custom Matcher) reach a session.
+    """
+    if not isinstance(match, str):
+        if isinstance(match, type):
+            raise TypeError(
+                f"match must be a Matcher instance, not the class itself; "
+                f"did you mean {match.__name__}()?"
+            )
+        if callable(getattr(match, "match", None)):
+            return match
+        raise TypeError(
+            f"match must be a strategy name or a Matcher instance (an object "
+            f"with a .match(...) method); got {type(match).__name__}"
+        )
     try:
-        return _REGISTRY[name]()  # type: ignore[no-any-return]
+        return _REGISTRY[match]()  # type: ignore[no-any-return]
     except KeyError:
         raise ValueError(
-            f"unknown match strategy {name!r}; available: {sorted(_REGISTRY)}"
+            f"unknown match strategy {match!r}; available: {sorted(_REGISTRY)}"
         ) from None

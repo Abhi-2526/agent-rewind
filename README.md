@@ -53,11 +53,13 @@ print(session.new_events)  # what happened after the intervention
 ### Zero code changes: auto-patching
 
 Don't want decorators? Patch the SDK itself — works with any framework
-built on `openai` or `litellm` (smolagents, etc.):
+built on `openai`, `anthropic`, `litellm`, or `mcp` (smolagents, LangChain,
+LangGraph, the OpenAI Agents SDK, etc.):
 
 ```python
 import rewind
-rewind.patch_litellm()          # or patch_openai(), or auto_patch()
+rewind.patch_openai()           # or patch_anthropic(), patch_litellm(),
+                                # patch_mcp(), or auto_patch() for all installed
 
 with rewind.record("run.rewind"):
     agent.run("task")           # unmodified framework agent
@@ -68,9 +70,27 @@ with rewind.replay("run.rewind"):
                                 # works identically
 ```
 
+`patch_openai()` covers `chat.completions` `.create`, `.parse` (structured
+output), `.stream(...)`, and `with_raw_response` (on both `.create` and
+`.parse` — the path LangChain/LangGraph use for structured output). It also
+covers the **Responses API** — `responses.create` (streaming and not),
+`responses.parse` (structured output), the `responses.stream(...)` helper, and
+`with_raw_response` on both — which is what the OpenAI Agents SDK uses by
+default.
+`patch_anthropic()` covers `messages.create` (including `with_raw_response`)
+and the `messages.stream(...)` helper (sync + async, with
+`get_final_message()`), plus the **beta Messages namespace**
+(`beta.messages.create`, sync + async, streaming + `with_raw_response`) that
+pydantic-ai and other frameworks use by default. `patch_mcp()` records Model Context Protocol
+`ClientSession.call_tool`/`list_tools`/`read_resource`. Provider SDKs are
+optional installs: `pip install agent-rewind[openai]` (or `[anthropic]`,
+`[mcp]`).
+
 Patching is idempotent, reversible (`unpatch = patch_litellm()`), and a
-no-op passthrough when no session is active. `rewind.integrations.patched()`
-is the context-manager form.
+no-op passthrough when no session is active. Overlapping consumers are
+reference-counted: if two call sites patch the same provider, interception
+survives until the *last* `unpatch()`. `rewind.integrations.patched()` is the
+context-manager form.
 
 ### Async and streaming
 
@@ -79,6 +99,15 @@ transparently, and the patches cover `AsyncOpenAI` and `litellm.acompletion`
 too. Sessions live in a `contextvars.ContextVar`, so concurrent asyncio
 tasks inherit the right session and unrelated tasks don't leak into each
 other's traces.
+
+> **Raw OS threads need the context.** Because the session lives in a
+> `ContextVar`, a call made in a bare `threading.Thread` or a
+> `ThreadPoolExecutor` worker runs with an *empty* context — it is neither
+> recorded nor served, so during replay it would hit the live API. asyncio
+> propagates context for you (`asyncio.gather`, `asyncio.to_thread` both
+> work); for manual threads, copy the context in:
+> `contextvars.copy_context().run(fn)` (or `ctx.run` as the executor's
+> `initializer`). This is a Python-level constraint, not a rewind choice.
 
 `stream=True` works on both paths, and recording is **lazy**: chunks are
 written to the trace as your agent consumes them, not up front. Abort a
@@ -103,19 +132,59 @@ with rewind.record("run.rewind", redact=scrub):
 
 Redaction runs before anything touches disk.
 
+`record()` also takes `meta={"git_sha": ..., "ticket": ...}` — an arbitrary
+dict stored in the trace header, shown by `rewind show` and available as
+`trace.meta` after `Trace.load()`.
+
 Inspect traces from the terminal:
 
 ```
 $ rewind show run.rewind -v          # dump every step
-$ rewind show run.rewind -i          # interactive stepper: n / p / j <step> / q
-$ rewind stats run.rewind
+$ rewind show run.rewind -i          # step through it: full-screen TUI on a
+                                     # terminal, line stepper otherwise
+$ rewind show run.rewind --tui       # force the full-screen curses browser
+$ rewind stats run.rewind            # counts by kind, errors, time, tokens + est. cost
+$ rewind stats run.rewind --no-cost  # tokens only, no price estimate
+$ rewind stats run.rewind --price gpt-4o=2.5/10   # override a per-1M-token price
 $ rewind diff a.rewind b.rewind      # where did two runs diverge? exit 1 if they did
+$ rewind diff a.rewind b.rewind -v -c 3   # full previews, 3 context steps per change
 ```
 
 `rewind diff` aligns two runs semantically (LCS over step identities), marks
 each step `equal`/`changed`/`inserted`/`deleted`, and points at the **first
 divergence** — the step where the model answered differently and everything
 downstream followed. The exit code makes it a one-line CI regression gate.
+
+### Full-screen stepper (TUI)
+
+`rewind show --tui` (and `-i` on a real terminal) opens a two-pane curses
+browser: a scrollable event list on the left, the selected step's
+request/response detail on the right. Keys: `j`/`k` (or arrows) move, `g`/`G`
+jump to top/bottom, `PgUp`/`PgDn` page, `/` filters by substring, `enter`
+expands the detail into pretty-printed JSON, `q` quits. It's stdlib-only and
+degrades gracefully — no terminal (a pipe, CI, `rewind show | less`) or no
+curses falls back to the line stepper automatically; `--no-tui` forces it.
+
+### Token & cost accounting
+
+`rewind stats` sums the tokens each model actually used (read from the
+recorded `usage`) and estimates the dollar cost from a built-in price table:
+
+```
+tokens & cost (estimated):
+  model                 calls      input     output       cost
+  gpt-4o-2024-08-06         2       2400        680    $0.0128
+  total                     2       2400        680    $0.0128
+  * cost is an ESTIMATE from built-in list prices (USD per 1M tokens) …
+```
+
+Tokens are exact; the dollar figure is a best-effort estimate (prices change
+and vary by contract) that you can override with `--price MODEL=IN/OUT`
+(repeatable) or `--prices-file prices.json`, or hide with `--no-cost`. Calls
+whose recording carries no usage (a stream without `stream_options=
+{"include_usage": True}`, or an errored call) are reported as *unknown*, never
+counted as zero. Programmatic access: `rewind.account(trace)` returns an
+`Accounting` (per-model `ModelUsage`, totals, `unpriced_models`).
 
 ## Replay matching strategies
 
@@ -124,11 +193,21 @@ downstream followed. The exit code makes it a one-line CI regression gate.
 | `strict` | request must match the recording exactly; drift raises `DivergenceError` with a diff | CI / regression tests |
 | `ordered` | serve by position, warn on payload drift | exploratory debugging after code changes |
 | `fuzzy` | serve the most similar recorded request within a look-ahead window; warns on approximate matches and skipped steps | replaying old traces against refactored agents |
-| `parallel` | serve by request *identity* (exact fingerprint), order-independent; identical duplicates served FIFO | agents that fire tools concurrently (`asyncio.gather`, thread pools) |
+| `parallel` | serve by request *identity* (exact fingerprint), order-independent; identical duplicates served FIFO | agents that fire tools concurrently (`asyncio.gather`, `asyncio.to_thread`) |
 
 Fuzzy matching never crosses kind (`llm`/`tool`) or call name, never rewinds
 to a consumed event, and refuses matches below its threshold (default 0.6,
-`FuzzyMatcher(threshold=...)`). Similarity is a pluggable backend
+searched within an 8-event look-ahead window). Both knobs are tunable —
+`match=` also accepts a configured matcher instance:
+
+```python
+with rewind.replay("run.rewind", match=rewind.FuzzyMatcher(threshold=0.8, window=16)):
+    ...
+```
+
+(`StrictMatcher`, `OrderedMatcher`, and `ParallelMatcher` are exported too,
+and anything implementing the `Matcher` protocol works — the strategy layer
+is deliberately pluggable.) Similarity is a pluggable backend
 (`rewind.set_similarity(fn)`); the default is a zero-dependency lexical
 scorer. For semantic matching — paraphrased prompts that share meaning but
 not words — install the extra and switch backends in one line:
@@ -137,6 +216,10 @@ not words — install the extra and switch backends in one line:
 # pip install agent-rewind[embeddings]
 rewind.use_embedding_similarity()   # cosine over sentence embeddings
 ```
+
+The default model is `all-MiniLM-L6-v2` (override with `model_name=`);
+embeddings are LRU-cached per unique request (`cache_size=2048`), so long
+traces encode each distinct request once.
 
 Parallel matching exists because concurrent tool calls complete in a
 different order every run; positional matching would call that divergence.
@@ -154,7 +237,14 @@ def test_flight_agent_regression():
 ```
 
 `ScriptedLLM` (a scriptable fake model) and `NeverCalled` are exported for
-exactly this: deterministic agent tests without an API key.
+exactly this: deterministic agent tests without an API key. Script items
+can be plain values (returned), Exceptions (raised — simulate provider
+failures), or callables (called with the request); the double tracks
+`.calls` and `.remaining`, and raises `ScriptExhausted` past the end.
+
+For CI, `replay(path, require_full_consumption=True)` turns "the run ended
+earlier than the recording" from an `UnconsumedEventsWarning` into a hard
+failure — the replayed agent must consume the whole trace to pass.
 
 ## Breakpoints: stop the agent mid-flight
 
@@ -166,10 +256,13 @@ with rewind.replay("run.rewind", break_at=2):
 When step 2 is served, the agent pauses inside `breakpoint()` — its real
 frames, message lists, and local state live on the stack, while the model
 behind it is a file. Inspect anything, for as long as you like, at $0, and
-re-run to this exact point forever. `on_step=callback` fires for every
-served event if you want programmatic hooks instead. Because replay is
-deterministic and in-process, ordinary `pdb` breakpoints in your own agent
-code also hit the same way every run.
+re-run to this exact point forever. `on_step=callback` fires with each
+served `Event` (its `.seq`, `.kind`, `.name`, `.request`, `.response`, ...)
+if you want programmatic hooks instead. Because replay is deterministic and
+in-process, ordinary `pdb` breakpoints in your own agent code also hit the
+same way every run. `break_at` goes through the standard `breakpoint()`
+machinery, so `PYTHONBREAKPOINT=ipdb.set_trace` picks your debugger and
+`PYTHONBREAKPOINT=0` disables the pause without editing code.
 
 ### The pytest plugin: golden traces in one marker
 
@@ -182,7 +275,9 @@ def test_flight(rewind_session):
 
 Plain `pytest` replays the trace offline. `pytest --rewind-record` runs
 marked tests live and (re-)records their golden traces — the cassette
-workflow with one flag. Relative paths resolve next to the test file.
+workflow with one flag. Relative paths resolve next to the test file, and
+the marker takes a matching strategy:
+`@pytest.mark.rewind_trace("traces/flight.rewind", match="fuzzy")`.
 
 ## LLM / tools / memory: what gets captured
 
@@ -190,17 +285,32 @@ rewind records the **nondeterminism boundary**, not your agent:
 
 - **LLMs** — `@rewind.llm` wraps any provider callable; requests/responses
   are opaque JSON. Or skip the decorator: `rewind.auto_patch()` intercepts
-  the `openai` and `litellm` SDKs directly (zero code changes, reversible,
-  passthrough when no session is active).
+  the `openai`, `anthropic`, and `litellm` SDKs directly (zero code changes,
+  reversible, passthrough when no session is active); `auto_patch("openai")`
+  patches only the named providers and raises if one is missing.
 - **Tools** — `@rewind.tool` wraps any side-effecting callable: HTTP, DBs,
-  shell, MCP. Exceptions are recorded and replayed too (`ReplayedError`).
+  shell. For Model Context Protocol servers, `patch_mcp()` records
+  `ClientSession` tool calls directly. Exceptions are recorded and replayed
+  too (`ReplayedError`); a tool result flagged `isError` is preserved as a
+  normal return value, not turned into a raised exception.
 - **Memory** — in-process state (message history, scratchpads) needs no
   capture: it's deterministic given the same llm/tool responses. External
   memory (vector stores, Redis) *is* a nondeterminism source — wrap reads
   with `@rewind.memory`, so `stats`/`diff` can separate "the model changed
   its answer" from "retrieval returned different context".
 
+All three decorators work on `async def` functions unchanged and accept a
+`name=` override (`@rewind.tool(name="search")`) when the qualified
+function name isn't the identity you want recorded.
+
 ## Runnable examples
+
+All demos run **offline against local stub servers** — no API key needed
+unless you point them at a real endpoint. Per-example requirements:
+`time_travel_demo` is pure stdlib; `real_agent_demo` and
+`async_streaming_demo` need `pip install openai`; `smolagents_demo` needs
+`smolagents[litellm]`; `langgraph_demo` needs `langgraph langchain-openai`;
+`openai_agents_demo` and `parallel_agents_demo` need `openai-agents`.
 
 - `examples/real_agent_demo.py` — the real OpenAI SDK against a local stub
   server: records a tool-calling run, kills the server, replays offline,
@@ -230,6 +340,102 @@ rewind records the **nondeterminism boundary**, not your agent:
   with a replayed input and see strict matching raise `DivergenceError`
   while fuzzy matching absorbs it with a warning.
 
+## API reference
+
+Everything `rewind` exports, one line each.
+
+### Sessions (context managers — each yields a `Session`)
+
+| API | what it does |
+|---|---|
+| `record(path, *, meta=None, redact=None, normalize=None)` | record a live run to `path`, flushed per event; `meta` dict lands in the trace header; `redact` scrubs stored payloads; `normalize` drops volatile fields from each call's fingerprint (pass the same fn to `replay`/`fork`) |
+| `replay(path, *, match="strict", require_full_consumption=False, on_step=None, break_at=None, redact=None, normalize=None)` | replay offline; `match` is a strategy name from the table above or a configured `Matcher` instance; `require_full_consumption=True` fails the run if the trace isn't fully consumed; `redact` scrubs any live tail events; `normalize` must match the one used at record |
+| `fork(path, *, at, match="strict", save_as=None, redact=None, normalize=None)` | serve steps `[0, at)` from the trace, then go live; `at=len(trace)` extends a finished run; `save_as` writes a new trace whose header carries `forked_from` provenance (and is itself replayable from step 0); `redact` scrubs the live-suffix events the fork records; `normalize` must match the one used at record |
+| `current_session()` | the active `Session` (or `None`); lives in a `contextvars.ContextVar`, so asyncio tasks inherit it |
+| `Session` | what the context managers yield: `.trace`, `.new_events` (live fork-suffix events), `.cursor`, `.mode` |
+
+### Capture
+
+| API | what it does |
+|---|---|
+| `@rewind.llm` / `@rewind.tool` / `@rewind.memory` | wrap any sync or async callable; optional `name=` overrides the recorded call name |
+| `patch_openai()` | class-level patch of `Completions`/`AsyncCompletions` `.create`, `.parse`, `.stream(...)`, and `with_raw_response`, plus the **Responses API** (`Responses`/`AsyncResponses` `.create`, `.parse`, `.stream(...)`, `with_raw_response`) the OpenAI Agents SDK uses by default (sync + async + streaming); returns an `unpatch()` |
+| `patch_anthropic()` | patches `Messages`/`AsyncMessages` `.create` (incl. `stream=True`) and the `messages.stream(...)` helper (sync + async); returns an `unpatch()` |
+| `patch_litellm()` | patches `litellm.completion`/`litellm.acompletion` (sync + async + streaming); returns an `unpatch()` |
+| `patch_mcp()` | patches `mcp.ClientSession` `.call_tool` (a `tool` event), `.list_tools` (`tool`), `.read_resource` (`memory`); returns an `unpatch()` |
+| `patch_thread_pool()` | copy the submitting thread's context into stdlib `ThreadPoolExecutor` workers so calls in `submit`/`map` are recorded (replay with `match="parallel"`); returns an `unpatch()`. asyncio & context-copying frameworks (LangChain) don't need it |
+| `auto_patch(*providers)` | patch every installed provider SDK, or just the named ones (`"openai"`, `"anthropic"`, `"litellm"`, `"mcp"`); returns one `unpatch()` for everything |
+| `rewind.integrations.patched(*providers)` | context-managed `auto_patch`: patch on entry, restore on exit |
+
+All patchers are idempotent, reversible, reference-counted (the original is
+restored only when the last overlapping consumer unpatches), and a no-op
+passthrough when no session is active.
+
+### Traces and events
+
+| API | what it does |
+|---|---|
+| `Trace` | in-memory trace: `Trace.load(path)`, `.dump(path)`, `.events`, `.meta`, `.version`, `len()`, iterable |
+| `Event` | one step: `.seq`, `.kind` (`llm`/`tool`/`memory`), `.name`, `.fingerprint`, `.request`, `.response`, `.error`, `.duration_ms`, `.ts`, `.live` |
+
+### Diffing (programmatic — what `rewind diff` uses)
+
+| API | what it does |
+|---|---|
+| `diff_traces(a, b)` | paths or `Trace` objects → `TraceDiff` via LCS alignment over step identities |
+| `TraceDiff` | `.entries`, `.diverged`, `.first_divergence`, `.summary()` |
+| `DiffEntry` | one aligned row: `.op` (`equal`/`changed`/`deleted`/`inserted`), `.a`, `.b`, `.similarity`, `.step` |
+| `render_text(diff, *, context=1, verbose=False)` | the human-readable report the CLI prints |
+
+### Accounting (programmatic — what `rewind stats` uses)
+
+| API | what it does |
+|---|---|
+| `account(trace, *, prices=None)` | walk a trace's llm events → `Accounting`; `prices` (a `{model: ModelPrice}` map) is merged over the built-in table |
+| `Accounting` | `.per_model` (sorted `ModelUsage` list), `.total_input_tokens`, `.total_output_tokens`, `.total_tokens`, `.total_cost`, `.calls_without_usage`, `.unpriced_models` |
+| `ModelUsage` | per model: `.model`, `.calls`, `.calls_with_usage`, `.calls_without_usage`, `.input_tokens`, `.output_tokens`, `.total_tokens`, `.priced`, `.cost` |
+| `ModelPrice(input, output)` | USD per 1,000,000 tokens |
+| `DEFAULT_PRICES` | the built-in, approximate, overridable price table |
+
+### Similarity (fuzzy matching backend)
+
+| API | what it does |
+|---|---|
+| `StrictMatcher` / `OrderedMatcher` / `FuzzyMatcher(threshold=0.6, window=8)` / `ParallelMatcher` | the strategy classes behind the `match=` names; pass a configured instance (or your own `Matcher` implementation) to `replay`/`fork` |
+| `set_similarity(fn)` | install any `(a, b) -> float in [0, 1]` as the backend |
+| `lexical_similarity` | the zero-dep default: difflib ratio blended with token-set Jaccard |
+| `use_embedding_similarity(model_name=..., *, cache_size=2048)` | semantic cosine over sentence embeddings; requires `agent-rewind[embeddings]` |
+
+### Test doubles
+
+| API | what it does |
+|---|---|
+| `ScriptedLLM(script)` | fake model that plays a script; items are values (returned), Exceptions (raised), or callables (called with the request); tracks `.calls`, `.remaining` |
+| `NeverCalled(label=...)` | raises `LiveCallDuringReplay` if any live call reaches it — proof a replay stayed offline |
+
+### Errors and warnings
+
+| API | raised / emitted when |
+|---|---|
+| `RewindError` | base class for all rewind errors |
+| `DivergenceError` | replay can't match an incoming call; carries `.step`, `.reason`, `.expected`, `.got` plus a unified diff and a fix hint |
+| `ReplayedError` | replay re-raises an error that occurred at record time (`.original_type`, `.original_message`, `.step`). When the original exception class resolves, the raised instance also subclasses it (and carries scalar attrs like `.status_code`), so an agent's `except ProviderError: retry()` recovery reproduces on replay |
+| `TraceFormatError` | missing, corrupt, empty, or newer-format trace file |
+| `ScriptExhausted` | a `ScriptedLLM` ran out of scripted responses |
+| `LiveCallDuringReplay` | a `NeverCalled` double was reached during replay |
+| `LossySerializationWarning` | a value was recorded as its `repr` (emitted at record time) |
+| `FuzzyMatchWarning` | fuzzy replay served an approximate or out-of-position match |
+| `ReplayDriftWarning` | `match="ordered"` served a response for a drifted request |
+| `UnconsumedEventsWarning` | replay ended with recorded events left unconsumed |
+
+### CLI
+
+| command | what it does |
+|---|---|
+| `rewind show <trace> [-v] [-i]` | list every step; `-v` adds request/response previews; `-i` opens the interactive stepper (`n`/`p`/`j <step>`/`q`) |
+| `rewind stats <trace>` | recording timestamp, event counts by kind, error count, total recorded live time, first error |
+| `rewind diff <a> <b> [-v] [-c N]` | semantic diff with first-divergence report; `-c` sets context steps; **exit code 1 on divergence** (CI gate) |
+
 ## Design notes
 
 - Traces are JSON-lines: human-readable, git-diffable, versioned header,
@@ -237,20 +443,96 @@ rewind records the **nondeterminism boundary**, not your agent:
   elsewhere.
 - Non-JSON-able values are recorded as their `repr` with a
   `LossySerializationWarning` **at record time** — you find out about fidelity
-  loss while you can still fix it.
+  loss while you can still fix it. (`bytes` keep their exact contents, stored
+  tagged as UTF-8 or hex rather than a repr; pydantic models and dataclasses
+  are converted structurally.)
+- Determinism of identity: a call's fingerprint must be identical in every
+  process, or a valid record-now/replay-later run would spuriously diverge.
+  Anything whose default string form is process-dependent is therefore
+  canonicalized before it reaches the fingerprint: a `set`/`frozenset` becomes a
+  **sorted list** (its native order is hash-derived, and CPython randomizes
+  string hashing per process), memory addresses in a `repr` are normalized
+  away, and a non-string dict **key** (a `frozenset`, a custom object) is
+  stringified through the same ladder rather than a raw `str(key)`. Like
+  tuple→list, set→sorted-list is a type change, not a value change — a tool that
+  *returns* a set replays as a sorted list.
 - Secrets: pass `redact=` to `record()`; redaction runs before anything
   touches disk.
-- Concurrency: recording serializes events in completion order; replaying
-  concurrent calls deterministically is what `match="parallel"` is for.
+- Concurrency: the session lock is held only to reserve a call's seq and
+  append its finished event — never across the live call itself — so
+  concurrent calls (async tasks or threads) really overlap and a slow
+  synchronous call can't stall the event loop. Events land in completion
+  order carrying call-start seqs and are re-sorted by seq on load; replaying
+  concurrent calls deterministically is what `match="parallel"` is for. The
+  active session propagates via a `ContextVar` (asyncio-native); raw threads
+  must copy the context in (see the async section).
+- Redaction and identity: the redactor runs on the stored request/response
+  *and* on recorded error dicts, but a call's replay identity (fingerprint)
+  is taken over the un-redacted request — so scrubbing a payload never makes
+  a trace fail to replay. Pass `redact=` to `fork()`/`replay()` too and it
+  scrubs the live events they record for a fork's suffix (or any live tail),
+  so a forked run's fresh calls are redacted the same as the recorded prefix.
+
+## Known limitations
+
+Honest edges for a v0.5 alpha — none silent:
+
+- **`with_streaming_response.create(stream=True)` on the OpenAI Responses API
+  IS recorded** — this is how the OpenAI Agents SDK's `Runner.run_streamed`
+  streams (raw SSE), and it now records and replays fully offline. Other raw-SSE
+  paths (`with_streaming_response.parse`, and anthropic's raw streaming) are
+  still passed through with a `LossySerializationWarning`; use `.stream(...)`,
+  `create(stream=True)`, or `with_raw_response` there. (`.create`, `.parse`,
+  `.stream`, and `with_raw_response` are all covered.)
+- **Raw stdlib thread pools need `patch_thread_pool()`.** A call in a
+  `concurrent.futures.ThreadPoolExecutor` / `threading.Thread` worker starts with
+  an empty context and is neither recorded nor replayed (a one-time
+  `ThreadlessCallWarning` fires — never silent). Call `rewind.patch_thread_pool()`
+  to copy the submitting thread's context into workers; then those calls record
+  and replay offline (use `match="parallel"`, since completion order is
+  nondeterministic). asyncio tasks and well-behaved frameworks that copy context
+  themselves (e.g. LangChain's own `ContextThreadPoolExecutor`, verified) already
+  work without it.
+- **Volatile per-run fields in the request need `normalize=` (or `match="ordered"`/
+  `"fuzzy"`).** A timestamp, uuid, or per-run id stamped into a prompt (or a
+  framework field like the OpenAI Agents SDK's random `prompt_cache_key`) makes
+  the replayed request never byte-match the recording, so default `strict`
+  matching raises `DivergenceError`. Pass `normalize=fn` to `record()`/`replay()`/
+  `fork()` — the same function on both — to drop those fields from a call's
+  fingerprint *before* matching (the stored request keeps its real value); or
+  replay with `match="ordered"` to serve by position. Verified end-to-end: a
+  timestamped-prompt agent replays fully offline under `strict` with `normalize`,
+  and the OpenAI Agents SDK under `match="ordered"`.
+- **Lexical fuzzy matching over-matches very short arguments.** The default
+  `match="fuzzy"` similarity is lexical; for tiny requests the constant request
+  scaffolding can push unrelated short tool args over the threshold. Raise the
+  threshold (`FuzzyMatcher(threshold=…)`) or switch to embeddings
+  (`use_embedding_similarity()`) for short/structured requests.
+- **Anthropic `messages.stream()` records the raw event stream.** The SDK's
+  synthesized higher-level events (`text`, `thinking`, `citation`, …) are
+  derived from the raw events and carry cumulative snapshots, so they aren't
+  recorded (that would bloat the trace quadratically). Iterating a *replayed*
+  stream yields the raw events; `text_stream`, `get_final_message()`, and
+  `get_final_text()` replay exactly — prefer them for offline replay.
+- **A redactor must not RETURN rewind's internal marker sentinels.** If a
+  `redact=` function returns a dict whose sole key is `__bytes_utf8__`,
+  `__bytes_hex__`, or `__rewind_literal__`, that value is revived to `bytes` on
+  replay. The redactor sees the JSON-able form (so it can scrub secrets inside
+  pydantic models and objects), and its output is re-canonicalized without
+  re-escaping — which can't tell a genuine bytes marker from a redactor-emitted
+  look-alike. Don't emit those reserved keys from a redactor (return a normal
+  string/dict); ordinary redaction is unaffected.
 
 ## Status
 
-v0.4 — record/replay/fork, strict/ordered/fuzzy/parallel matching,
-`rewind diff`, interactive stepper, pytest plugin, `@rewind.memory`,
-OpenAI/litellm auto-patching (sync + async + streaming), mid-flight
-breakpoints (`break_at`/`on_step`), optional embedding similarity
-(`agent-rewind[embeddings]`).
-Roadmap: MCP proxy recording, `patch_anthropic()`, full-screen TUI.
+v0.5 — record/replay/fork, strict/ordered/fuzzy/parallel matching,
+`rewind diff`, full-screen TUI + line stepper, token/cost accounting in
+`rewind stats`, pytest plugin, `@rewind.memory`, auto-patching for
+OpenAI (chat.completions + Responses API, incl. `.parse`/`.stream`/`with_raw_response`),
+Anthropic, litellm, and
+MCP (sync + async + streaming), mid-flight breakpoints (`break_at`/`on_step`),
+optional embedding similarity (`agent-rewind[embeddings]`).
+Roadmap: `patch_gemini()`, per-run cost budgets, HTML trace export.
 
 ## License
 

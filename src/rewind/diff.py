@@ -170,9 +170,9 @@ def render_text(diff: TraceDiff, *, context: int = 1, verbose: bool = False) -> 
             if e.a.fingerprint != e.b.fingerprint:
                 lines.append(f"    req  a: {_short(e.a.request)}")
                 lines.append(f"    req  b: {_short(e.b.request)}")
-            lines.append(f"    resp a: {_short(e.a.error or e.a.response)}")
-            lines.append(f"    resp b: {_short(e.b.error or e.b.response)}")
+            lines.append(f"    resp a: {_short(e.a.error if e.a.error is not None else e.a.response)}")
+            lines.append(f"    resp b: {_short(e.b.error if e.b.error is not None else e.b.response)}")
         elif e.op in ("deleted", "inserted") or verbose:
             lines.append(f"    req:  {_short(ev.request)}")
-            lines.append(f"    resp: {_short(ev.error or ev.response)}")
+            lines.append(f"    resp: {_short(ev.error if ev.error is not None else ev.response)}")
     return "\n".join(lines)

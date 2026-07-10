@@ -77,7 +77,13 @@ def test_crash_during_recording_leaves_usable_trace(trace_path):
 
     trace = rewind.Trace.load(trace_path)
     assert len(trace) == 3
-    assert trace.events[-1].error == {"type": "ValueError", "message": "dead"}
+    # The error record carries the class provenance (module/qualname) so replay
+    # can raise an exception catchable as the original class.
+    err = trace.events[-1].error
+    assert err["type"] == "ValueError"
+    assert err["message"] == "dead"
+    assert err["module"] == "builtins"
+    assert err["qualname"] == "ValueError"
 
 
 def test_replay_warns_on_unconsumed_events(trace_path):

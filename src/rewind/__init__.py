@@ -18,8 +18,22 @@
         agent.run(task)                     # history to step 22, live after
 """
 
+from .accounting import (
+    DEFAULT_PRICES,
+    Accounting,
+    ModelPrice,
+    ModelUsage,
+    account,
+)
 from .decorators import llm, memory, tool
-from .integrations import auto_patch, patch_litellm, patch_openai
+from .integrations import (
+    auto_patch,
+    patch_anthropic,
+    patch_litellm,
+    patch_mcp,
+    patch_openai,
+    patch_thread_pool,
+)
 from .diff import DiffEntry, TraceDiff, diff_traces, render_text
 from .errors import (
     DivergenceError,
@@ -29,11 +43,20 @@ from .errors import (
     ScriptExhausted,
     TraceFormatError,
 )
-from .matching import FuzzyMatchWarning, ReplayDriftWarning
+from .matching import (
+    FuzzyMatcher,
+    FuzzyMatchWarning,
+    Matcher,
+    OrderedMatcher,
+    ParallelMatcher,
+    ReplayDriftWarning,
+    StrictMatcher,
+)
 from .mock import NeverCalled, ScriptedLLM
 from .similarity import lexical_similarity, set_similarity, use_embedding_similarity
 from .session import (
     Session,
+    ThreadlessCallWarning,
     UnconsumedEventsWarning,
     current_session,
     fork,
@@ -42,7 +65,7 @@ from .session import (
 )
 from .trace import Event, LossySerializationWarning, Trace
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "record",
@@ -54,6 +77,9 @@ __all__ = [
     "auto_patch",
     "patch_openai",
     "patch_litellm",
+    "patch_anthropic",
+    "patch_mcp",
+    "patch_thread_pool",
     "Trace",
     "Event",
     "Session",
@@ -67,6 +93,16 @@ __all__ = [
     "set_similarity",
     "lexical_similarity",
     "use_embedding_similarity",
+    "account",
+    "Accounting",
+    "ModelUsage",
+    "ModelPrice",
+    "DEFAULT_PRICES",
+    "Matcher",
+    "StrictMatcher",
+    "OrderedMatcher",
+    "FuzzyMatcher",
+    "ParallelMatcher",
     "FuzzyMatchWarning",
     "RewindError",
     "DivergenceError",
@@ -76,6 +112,7 @@ __all__ = [
     "LiveCallDuringReplay",
     "LossySerializationWarning",
     "ReplayDriftWarning",
+    "ThreadlessCallWarning",
     "UnconsumedEventsWarning",
     "__version__",
 ]

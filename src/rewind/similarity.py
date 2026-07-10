@@ -104,7 +104,7 @@ def use_embedding_similarity(
         )
         if den == 0.0:
             return 0.0
-        return max(0.0, min(1.0, num / den))  # cosine, clamped to [0, 1]
+        return float(max(0.0, min(1.0, num / den)))  # cosine, clamped to [0, 1]
 
     set_similarity(embedding_similarity)
     return embedding_similarity

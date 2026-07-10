@@ -45,10 +45,12 @@ class ScriptedLLM:
             )
         item = self.script[self._index]
         self._index += 1
+        if isinstance(item, type) and issubclass(item, Exception):
+            raise item()  # a scripted exception CLASS -> instantiate and raise
         if isinstance(item, Exception):
             raise item
         if callable(item):
-            return item(request)
+            return item(**request)  # "called with the request kwargs" (docstring)
         return item
 
 
