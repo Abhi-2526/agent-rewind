@@ -6,6 +6,20 @@ on:
   pull_request:
 
 jobs:
+  # A dedicated, PR-gating lint job: ruff (style) + mypy --strict (types).
+  # Split from the test matrix so "lint" is its own required status check
+  # and style/type failures are visible at a glance, not buried in one leg.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: mypy src/rewind
+
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -17,7 +31,5 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
-      - run: ruff check src tests
-      - run: mypy src/rewind
       - run: pytest
       # $0 forever: no test touches a network or an API key.
