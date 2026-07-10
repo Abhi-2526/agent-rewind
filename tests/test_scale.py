@@ -96,3 +96,44 @@ def test_torn_tail_on_large_trace_still_loads(tmp_path):
         trace = Trace.load(path)
     assert len(trace) == n - 1
     assert json.loads(json.dumps(trace.events[-1].to_dict()))  # intact tail event
+
+
+def test_multimodal_externalized_trace_is_small_and_replays(tmp_path):
+    """The 0.6 scale story end-to-end: 200 turns re-sending a 1 MB image.
+    Inline (v1) that is ~200 MB of trace; with externalize= it is a few
+    hundred KB of markers + ONE content-addressed blob, opens lazily, and
+    strict-replays offline (fingerprints are over the full content)."""
+    import rewind
+    from rewind.trace import blob_dir_for
+
+    image = "P" * 1_000_000  # stands in for a base64 image, re-sent every turn
+    path = tmp_path / "mm.rewind"
+
+    @rewind.llm(name="vision")
+    def vision(turn, image):
+        return f"answer-{turn}"
+
+    t0 = time.perf_counter()
+    with rewind.record(path, externalize=64_000):
+        for turn in range(200):
+            vision(turn=turn, image=image)
+    record_s = time.perf_counter() - t0
+
+    blobs = [p for p in blob_dir_for(path).iterdir() if not p.name.startswith(".")]
+    assert len(blobs) == 1, "one repeated image -> one blob"
+    assert path.stat().st_size < 500_000, (
+        f"trace should hold markers, not megabytes: {path.stat().st_size:,} B"
+    )
+
+    t0 = time.perf_counter()
+    with rewind.replay(path, require_full_consumption=True):
+        for turn in range(200):
+            assert vision(turn=turn, image=image) == f"answer-{turn}"
+    replay_s = time.perf_counter() - t0
+    assert record_s < 30 and replay_s < 30
+
+    print(
+        f"\nmultimodal scale: 200 x 1MB turns -> "
+        f"{path.stat().st_size / 1e3:.0f} KB trace + 1 blob; "
+        f"record {record_s:.2f}s, strict replay {replay_s:.2f}s"
+    )

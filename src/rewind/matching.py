@@ -262,26 +262,30 @@ class ParallelMatcher:
         """Fork-bounded serve: match by identity only within [0, limit) and
         only among unconsumed events; return None ('go live') on a miss rather
         than raising -- beyond the fork boundary a miss is expected."""
-        for ev in trace.events[:limit]:
-            if ev.seq in self.consumed:
+        for i, m in enumerate(trace.metas[:limit]):
+            if m.seq in self.consumed:
                 continue
-            if ev.fingerprint == fp:
-                self.consumed.add(ev.seq)
-                return ev
+            if m.fingerprint == fp:
+                self.consumed.add(m.seq)
+                return trace.events[i]
         return None
 
     def match(
         self, cursor: int, kind: str, name: str, fp: str, request: Any, trace: Trace
     ) -> Event:
-        nearest: Event | None = None
-        for ev in trace.events:
-            if ev.seq in self.consumed:
+        # Identity scans run over the METAS (seq/fingerprint skeletons): on a
+        # lazily-opened trace this touches no payload bodies -- only the one
+        # matched event is hydrated. Scanning trace.events here would re-read
+        # the whole file per call (O(N^2) replay) on big traces.
+        nearest_i: "int | None" = None
+        for i, m in enumerate(trace.metas):
+            if m.seq in self.consumed:
                 continue
-            if ev.fingerprint == fp:
-                self.consumed.add(ev.seq)
-                return ev
-            if nearest is None and ev.kind == kind and ev.name == name:
-                nearest = ev  # best hint for the error message
+            if m.fingerprint == fp:
+                self.consumed.add(m.seq)
+                return trace.events[i]
+            if nearest_i is None and m.kind == kind and m.name == name:
+                nearest_i = i  # best hint for the error message
         raise DivergenceError(
             step=cursor,
             reason=(
@@ -289,7 +293,7 @@ class ParallelMatcher:
                 f"by identity (match='parallel' requires an exact request "
                 f"match; {len(trace.events) - len(self.consumed)} events remain)"
             ),
-            expected=nearest.summary() if nearest is not None else None,
+            expected=trace.events[nearest_i].summary() if nearest_i is not None else None,
             got={"kind": kind, "name": name, "request": request},
         )
 

@@ -108,7 +108,7 @@ def _tui_supported() -> bool:
 
 
 def cmd_show(args: argparse.Namespace) -> int:
-    trace = Trace.load(args.trace)
+    trace = Trace.open(args.trace)
     # `-i` auto-upgrades to the full-screen TUI on a real terminal; `--tui`
     # asks for it explicitly; `--no-tui` forces the plain line stepper. Any
     # unsupported/failed TUI falls back to the line stepper, never a crash.
@@ -196,7 +196,7 @@ def _fmt_cost(c: float) -> str:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    trace = Trace.load(args.trace)
+    trace = Trace.open(args.trace)
     try:
         prices = _parse_price_overrides(
             getattr(args, "price", None), getattr(args, "prices_file", None)
@@ -283,6 +283,44 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return 1 if diff.diverged else 0  # CI-friendly exit code
 
 
+def cmd_compact(args: argparse.Namespace) -> int:
+    """Gzip a finished trace for archival. Same format inside; `rewind` and
+    `Trace.load/open` read it transparently (eagerly -- gzip has no random
+    access). Live recording stays uncompressed on purpose: per-line flush is
+    the crash-safety guarantee. Repeated-history JSONL typically shrinks
+    10-50x. Blobs (`<trace>.blobs/`) stay in place -- a compacted
+    `run.rewind.gz` keeps resolving against `run.rewind.blobs/`."""
+    import gzip
+    import shutil
+    from pathlib import Path
+
+    from .trace import _is_gzipped, blob_dir_for
+
+    src = Path(args.trace)
+    if not src.exists():
+        print(f"rewind: error: trace file not found: {src}", file=sys.stderr)
+        return 2
+    if _is_gzipped(src):
+        print(f"rewind: error: {src} is already gzip-compacted", file=sys.stderr)
+        return 2
+    Trace.open(src)  # validate before archiving: refuse to compact garbage
+    out = Path(args.output) if args.output else Path(str(src) + ".gz")
+    with open(src, "rb") as fin, gzip.open(out, "wb", compresslevel=9) as fout:
+        shutil.copyfileobj(fin, fout)
+    before, after = src.stat().st_size, out.stat().st_size
+    print(f"{src} ({before:,} B) -> {out} ({after:,} B), "
+          f"{before / max(after, 1):.1f}x smaller")
+    src_blobs = blob_dir_for(src)
+    if src_blobs.is_dir():
+        out_blobs = blob_dir_for(out)
+        if out_blobs != src_blobs:
+            shutil.copytree(src_blobs, out_blobs, dirs_exist_ok=True)
+            print(f"copied blob directory -> {out_blobs}")
+        else:
+            print(f"blobs stay at {src_blobs} (resolved automatically)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="rewind", description="Record, replay, and time-travel-debug LLM agent runs."
@@ -326,6 +364,14 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("-c", "--context", type=int, default=1,
                         help="equal events to show around each change")
     p_diff.set_defaults(func=cmd_diff)
+
+    p_compact = sub.add_parser(
+        "compact", help="gzip a finished trace for archival (loads transparently)"
+    )
+    p_compact.add_argument("trace")
+    p_compact.add_argument("-o", "--output", metavar="PATH",
+                           help="output path (default: <trace>.gz)")
+    p_compact.set_defaults(func=cmd_compact)
 
     args = parser.parse_args(argv)
     try:

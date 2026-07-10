@@ -186,6 +186,41 @@ whose recording carries no usage (a stream without `stream_options=
 counted as zero. Programmatic access: `rewind.account(trace)` returns an
 `Accounting` (per-model `ModelUsage`, totals, `unpriced_models`).
 
+## Big traces & multimodal runs
+
+Trace size is driven by payload *bytes*, not step count — 5,000 text events
+(~22 MB) load in ~0.1 s and strict-replay in ~0.5 s. What blows traces up is
+multimodal content re-sent every turn. Three tools, all optional:
+
+```python
+with rewind.record("run.rewind", externalize=64_000):   # bytes threshold
+    agent.run("describe these screenshots")
+```
+
+- **`externalize=`** stores any payload leaf ≥ the threshold as a
+  content-addressed file under `run.rewind.blobs/` and leaves a hash marker
+  in the trace line. A vision agent re-sending one 1 MB image for 200 turns
+  writes a **72 KB** trace plus **one** blob (measured in
+  `tests/test_scale.py`) instead of ~200 MB. Replay identity is unchanged —
+  fingerprints are computed over the full content — and replay serves the
+  original values back. The trace becomes a *file + blob directory* pair:
+  keep them together (a missing blob fails loudly with the sha and expected
+  path). Marks the trace format v2; older rewinds refuse it cleanly.
+- **Lazy loading** is automatic: `replay()`, `fork()`, and the CLI open
+  traces via `Trace.open()`, which keeps only a ~200-byte skeleton per event
+  in memory and reads bodies back on demand — replay memory is O(events),
+  not O(bytes), even for old v1 traces with inline payloads. (`Trace.load()`
+  keeps the fully-materialized behavior.)
+- **`rewind compact run.rewind`** gzips a *finished* trace (repeated-history
+  JSONL typically shrinks 10–50×); everything loads `.rewind.gz`
+  transparently. Live recording stays uncompressed on purpose — per-line
+  flush is the crash-safety guarantee.
+
+Request **delta-encoding** was considered and rejected: it would break the
+format's core properties (human-inspectable, git-diffable, torn-line
+tolerant — one corrupt line would poison every later request), and blobs +
+compression already deliver the win without the semantic risk.
+
 ## Replay matching strategies
 
 | mode | behavior | use for |
@@ -359,7 +394,7 @@ Everything `rewind` exports, one line each.
 
 | API | what it does |
 |---|---|
-| `record(path, *, meta=None, redact=None, normalize=None)` | record a live run to `path`, flushed per event; `meta` dict lands in the trace header; `redact` scrubs stored payloads; `normalize` drops volatile fields from each call's fingerprint (pass the same fn to `replay`/`fork`) |
+| `record(path, *, meta=None, redact=None, normalize=None, externalize=None)` | record a live run to `path`, flushed per event; `meta` dict lands in the trace header; `redact` scrubs stored payloads; `normalize` drops volatile fields from each call's fingerprint (pass the same fn to `replay`/`fork`); `externalize` (byte threshold) stores big payloads content-addressed under `<path>.blobs/` — see *Big traces* |
 | `replay(path, *, match="strict", require_full_consumption=False, on_step=None, break_at=None, redact=None, normalize=None)` | replay offline; `match` is a strategy name from the table above or a configured `Matcher` instance; `require_full_consumption=True` fails the run if the trace isn't fully consumed; `redact` scrubs any live tail events; `normalize` must match the one used at record |
 | `fork(path, *, at, match="strict", save_as=None, redact=None, normalize=None)` | serve steps `[0, at)` from the trace, then go live; `at=len(trace)` extends a finished run; `save_as` writes a new trace whose header carries `forked_from` provenance (and is itself replayable from step 0); `redact` scrubs the live-suffix events the fork records; `normalize` must match the one used at record |
 | `current_session()` | the active `Session` (or `None`); lives in a `contextvars.ContextVar`, so asyncio tasks inherit it |
@@ -386,7 +421,7 @@ passthrough when no session is active.
 
 | API | what it does |
 |---|---|
-| `Trace` | in-memory trace: `Trace.load(path)`, `.dump(path)`, `.events`, `.meta`, `.version`, `len()`, iterable |
+| `Trace` | a recorded trace: `Trace.open(path)` (lazy — skeleton in memory, bodies hydrate on access; what `replay`/`fork`/CLI use), `Trace.load(path)` (eager), `.dump(path)`, `.events`, `.meta`, `.version`, `len()`, iterable |
 | `Event` | one step: `.seq`, `.kind` (`llm`/`tool`/`memory`), `.name`, `.fingerprint`, `.request`, `.response`, `.error`, `.duration_ms`, `.ts`, `.live` |
 
 ### Diffing (programmatic — what `rewind diff` uses)
@@ -448,6 +483,7 @@ passthrough when no session is active.
 | `rewind show <trace> [-v] [-i]` | list every step; `-v` adds request/response previews; `-i` opens the interactive stepper (`n`/`p`/`j <step>`/`q`) |
 | `rewind stats <trace>` | recording timestamp, event counts by kind, error count, total recorded live time, first error |
 | `rewind diff <a> <b> [-v] [-c N]` | semantic diff with first-divergence report; `-c` sets context steps; **exit code 1 on divergence** (CI gate) |
+| `rewind compact <trace> [-o PATH]` | gzip a finished trace for archival (10–50× on repeated-history runs); loads transparently everywhere |
 
 ## Design notes
 
@@ -563,15 +599,12 @@ Honest edges for a v0.5 alpha — none silent:
   connection, provider-specific lazy properties — was never recordable and
   raises an `AttributeError` that says so, naming rewind. Loud, never wrong
   data.
-- **Traces live fully in memory.** `Trace.load` materializes every event, and
-  a recording session keeps its events in RAM as well (each is also flushed
-  to disk immediately — crash safety is unaffected). Step *count* is not the
-  ceiling: 5,000 text events (~22 MB) load in ~0.1 s and strict-replay in
-  ~0.25 s (pinned by `tests/test_scale.py`). Payload *bytes* are: runs that
-  embed base64 images/audio in requests multiply trace size by the media
-  size, and memory scales with it. For such runs today, `redact=` can drop
-  or truncate the heavy fields you don't need replayed. Indexed/lazy loading
-  and opt-in compression are roadmapped behind the existing versioned header.
+- **Scale edges that remain** (see *Big traces & multimodal runs* for what's
+  solved): a trace's `.blobs/` directory must travel with the file — replay
+  without it fails loudly, never silently; gzip-compacted traces load eagerly
+  (no random access into a gzip stream); and record-time canonicalization
+  still walks the full payload once per call (sha256 + JSON of a 1 MB image ≈
+  ~5 ms), which is the price of exact fingerprints.
 - **A redactor must not RETURN rewind's internal marker sentinels.** If a
   `redact=` function returns a dict whose sole key is `__bytes_utf8__`,
   `__bytes_hex__`, or `__rewind_literal__`, that value is revived to `bytes` on
@@ -583,6 +616,9 @@ Honest edges for a v0.5 alpha — none silent:
 
 ## Status
 
+v0.6 — everything below, plus big-trace support: blob externalization
+(`externalize=`, format v2), lazy trace loading (`Trace.open`, automatic in
+replay/fork/CLI), and `rewind compact` archival gzip.
 v0.5 — record/replay/fork, strict/ordered/fuzzy/parallel matching,
 `rewind diff`, full-screen TUI + line stepper, token/cost accounting in
 `rewind stats`, pytest plugin, `@rewind.memory`, auto-patching for
@@ -590,9 +626,8 @@ OpenAI (chat.completions + Responses API, incl. `.parse`/`.stream`/`with_raw_res
 Anthropic, litellm, and
 MCP (sync + async + streaming), mid-flight breakpoints (`break_at`/`on_step`),
 optional embedding similarity (`agent-rewind[embeddings]`).
-Roadmap: `patch_gemini()` (now a ~30-line surface descriptor), indexed/lazy
-trace loading + opt-in gzip for multimodal-scale runs (behind the versioned
-header), per-run cost budgets, HTML trace export.
+Roadmap: `patch_gemini()` (now a ~30-line surface descriptor), per-run cost
+budgets, HTML trace export.
 
 ## License
 

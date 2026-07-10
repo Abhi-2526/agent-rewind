@@ -85,10 +85,10 @@ def diff_traces(
 ) -> TraceDiff:
     if not isinstance(a, Trace):
         a_path = str(a)
-        a = Trace.load(a)
+        a = Trace.open(a)
     if not isinstance(b, Trace):
         b_path = str(b)
-        b = Trace.load(b)
+        b = Trace.open(b)
 
     ids_a = [event_identity(e) for e in a.events]
     ids_b = [event_identity(e) for e in b.events]

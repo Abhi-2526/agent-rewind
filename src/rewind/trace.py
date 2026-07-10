@@ -19,25 +19,43 @@ Format decisions (deliberate, documented for future contributors):
   and a LossySerializationWarning is emitted AT RECORD TIME -- the user
   learns about fidelity loss when they can still fix it, not during
   replay when it is too late.
+* Format v2 = v1 plus blob externalization: when `record(externalize=N)` is
+  used, payload leaves >= N bytes are stored content-addressed under
+  `<trace>.blobs/<sha256>` and the line carries
+  {"__rewind_blob__": {"sha256":…, "bytes":…, "kind": "str"|"bytes"}}.
+  The header gains {"blobs": {"threshold": N}} and `rewind_format: 2`, so a
+  pre-v2 rewind refuses the file instead of serving marker dicts. Everything
+  else (crash safety, line-per-event, sorting, redaction order) is untouched;
+  fingerprints are computed over the FULL content before externalization, so
+  replay identity is byte-identical with and without it.
+* A whole finished trace may additionally be gzip'd (`rewind compact`);
+  load/open sniff the magic bytes and read it transparently (eagerly).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import gzip
 import hashlib
 import io
 import json
 import math
+import os
 import re
 import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 from .errors import TraceFormatError
 
-FORMAT_VERSION = 1
+# Newest trace format this rewind can READ. Plain recordings still write v1
+# (so they stay readable by older rewinds); a recording only becomes v2 when
+# it uses a v2 feature (blob externalization), at which point an older reader
+# must reject it loudly rather than mis-read the blob markers.
+FORMAT_VERSION = 2
+BASE_FORMAT_VERSION = 1
 
 # Default object reprs embed the instance's memory address
 # ("<Agent object at 0x104a2b3d0>"), which changes every process. Stripping
@@ -76,12 +94,21 @@ STREAM_ERROR_KEY = "__rewind_stream_error__"
 # error can report the real step instead of -1. Not part of the trace format.
 STREAM_STEP_KEY = "__rewind_stream_step__"
 
-# Single-key marker dicts that `from_jsonable` revives to `bytes`. A genuine
-# bytes value is serialized to one of these by the bytes branch; but a USER dict
-# that happens to have exactly this shape would be revived too (sentinel-
-# namespace collision), so `to_jsonable` escapes any user dict whose sole key
-# collides -- including the escape key itself -- wrapping it under _ESCAPE_KEY.
-_REVIVED_MARKERS = frozenset({"__bytes_utf8__", "__bytes_hex__"})
+# Payloads at or above the externalization threshold are stored as separate
+# content-addressed files under `<trace>.blobs/<sha256>`, with this marker left
+# in the event line: {"__rewind_blob__": {"sha256":…, "bytes": n, "kind":…}}.
+# A vision agent that re-sends the same image every turn stores it ONCE.
+# Traces that use the feature are written as format v2 (older rewinds reject
+# them loudly instead of mis-reading the marker).
+BLOB_KEY = "__rewind_blob__"
+
+# Single-key marker dicts that `from_jsonable` revives (bytes markers to
+# `bytes`, blob markers to their externalized content). A genuine marker is
+# only ever produced by rewind itself; a USER dict that happens to have exactly
+# this shape would be revived too (sentinel-namespace collision), so
+# `to_jsonable` escapes any user dict whose sole key collides -- including the
+# escape key itself -- wrapping it under _ESCAPE_KEY.
+_REVIVED_MARKERS = frozenset({"__bytes_utf8__", "__bytes_hex__", BLOB_KEY})
 _ESCAPE_KEY = "__rewind_literal__"
 
 # Cap serialization recursion so a pathologically deep (but finite) payload
@@ -310,25 +337,31 @@ def to_jsonable(
     return {"__repr__": _strip_addr(repr(obj))}
 
 
-def from_jsonable(obj: Any) -> Any:
+def from_jsonable(obj: Any, blobs: "Callable[[str], bytes] | None" = None) -> Any:
     """Reverse the LOSSLESS markers `to_jsonable` produces, so a replayed
     response is the same type it was at record time.
 
-    Only `bytes` markers are revived (they are exact); the lossy markers
-    (`__repr__`, `__cycle__`, `__truncated__`) are left as-is because the
-    original object cannot be reconstructed. A marker is only honoured when the
-    dict is EXACTLY `{marker: <str>}`, so ordinary data that merely contains a
-    similarly-named key is untouched.
+    Only exact markers are revived: `bytes` markers, and — when a `blobs`
+    resolver is supplied — externalized blob markers (resolved to their
+    original str/bytes content; a missing blob raises TraceFormatError, never
+    a silent None). The lossy markers (`__repr__`, `__cycle__`,
+    `__truncated__`) are left as-is because the original object cannot be
+    reconstructed. A marker is only honoured when the dict is EXACTLY
+    `{marker: …}`, so ordinary data that merely contains a similarly-named key
+    is untouched.
     """
     if isinstance(obj, list):
-        return [from_jsonable(x) for x in obj]
+        return [from_jsonable(x, blobs) for x in obj]
     if isinstance(obj, dict):
         if len(obj) == 1:
             inner = obj.get(_ESCAPE_KEY)
             if isinstance(inner, dict):
                 # An escaped user dict: return it verbatim (recursing only into
                 # its VALUES), NOT reviving its marker-shaped top level.
-                return {k: from_jsonable(v) for k, v in inner.items()}
+                return {k: from_jsonable(v, blobs) for k, v in inner.items()}
+            blob = obj.get(BLOB_KEY)
+            if isinstance(blob, dict) and blobs is not None:
+                return _revive_blob(blob, blobs)
             if isinstance(obj.get("__bytes_utf8__"), str):
                 return obj["__bytes_utf8__"].encode("utf-8")
             if isinstance(obj.get("__bytes_hex__"), str):
@@ -336,8 +369,123 @@ def from_jsonable(obj: Any) -> Any:
                     return bytes.fromhex(obj["__bytes_hex__"])
                 except ValueError:
                     return obj  # not a real hex marker: leave it
-        return {k: from_jsonable(v) for k, v in obj.items()}
+        return {k: from_jsonable(v, blobs) for k, v in obj.items()}
     return obj
+
+
+# -- blob externalization (format v2) ----------------------------------------
+
+
+def blob_dir_for(path: "str | Path") -> Path:
+    """The content-addressed blob directory that belongs to a trace file.
+
+    A compacted trace (`run.rewind.gz`, see `rewind compact`) keeps using the
+    original `run.rewind.blobs/` directory -- compaction gzips the event lines
+    only; blobs are already binary and stay where they are."""
+    s = str(path)
+    if s.endswith(".gz"):
+        s = s[:-3]
+    return Path(s + ".blobs")
+
+
+def _write_blob(blob_dir: Path, raw: bytes) -> str:
+    """Store `raw` content-addressed under blob_dir; returns its sha256 hex.
+    Existing content is never rewritten (that IS the dedupe: a repeated image
+    costs one file however many events reference it); new content lands via
+    tmp-file + atomic rename so concurrent recorders converge safely."""
+    sha = hashlib.sha256(raw).hexdigest()
+    target = blob_dir / sha
+    if not target.exists():
+        blob_dir.mkdir(parents=True, exist_ok=True)
+        tmp = blob_dir / f".{sha}.{os.getpid()}.tmp"
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+    return sha
+
+
+def externalize_blobs(payload: Any, blob_dir: Path, threshold: int) -> Any:
+    """Replace large leaves in an already-canonicalized, already-redacted
+    payload with content-addressed blob markers, writing each unique blob once.
+
+    Runs AFTER fingerprinting and redaction (see Session._append), so a call's
+    replay identity is computed over the full content — identical with and
+    without externalization — and the redactor always sees the real payload.
+    Strings >= threshold chars and bytes markers >= threshold raw bytes are
+    externalized; an `_ESCAPE_KEY`-wrapped user dict keeps its wrapper and its
+    own shape is never reinterpreted (only its values are walked), preserving
+    the sentinel-collision guarantees to_jsonable set up."""
+
+    def marker(raw: bytes, kind: str) -> dict[str, Any]:
+        return {BLOB_KEY: {
+            "sha256": _write_blob(blob_dir, raw), "bytes": len(raw), "kind": kind,
+        }}
+
+    def walk(obj: Any) -> Any:
+        if isinstance(obj, str):
+            if len(obj) >= threshold:
+                return marker(obj.encode("utf-8"), "str")
+            return obj
+        if isinstance(obj, list):
+            return [walk(x) for x in obj]
+        if isinstance(obj, dict):
+            if len(obj) == 1:
+                inner = obj.get(_ESCAPE_KEY)
+                if isinstance(inner, dict):
+                    return {_ESCAPE_KEY: {k: walk(v) for k, v in inner.items()}}
+                b = obj.get("__bytes_utf8__")
+                if isinstance(b, str) and len(b) >= threshold:
+                    return marker(b.encode("utf-8"), "bytes")
+                h = obj.get("__bytes_hex__")
+                if isinstance(h, str) and len(h) // 2 >= threshold:
+                    try:
+                        return marker(bytes.fromhex(h), "bytes")
+                    except ValueError:
+                        return obj  # not a real hex marker: leave it inline
+            return {k: walk(v) for k, v in obj.items()}
+        return obj
+
+    return walk(payload)
+
+
+def _revive_blob(marker: dict[str, Any], resolve: "Callable[[str], bytes]") -> Any:
+    sha = marker.get("sha256")
+    kind = marker.get("kind")
+    if not isinstance(sha, str):
+        raise TraceFormatError(f"malformed blob marker (no sha256): {marker!r}")
+    raw = resolve(sha)
+    if kind == "str":
+        return raw.decode("utf-8")
+    if kind == "bytes":
+        return raw
+    raise TraceFormatError(
+        f"blob {sha[:12]}… has unknown kind {kind!r}; this trace was written "
+        f"by a newer rewind — upgrade to replay it."
+    )
+
+
+def iter_blob_shas(payload: Any) -> "Iterator[str]":
+    """Yield every blob sha a canonicalized payload references (for copying a
+    trace's blobs alongside it — dump(), fork(save_as=…))."""
+    if isinstance(payload, list):
+        for x in payload:
+            yield from iter_blob_shas(x)
+    elif isinstance(payload, dict):
+        if len(payload) == 1:
+            blob = payload.get(BLOB_KEY)
+            if isinstance(blob, dict) and isinstance(blob.get("sha256"), str):
+                yield blob["sha256"]
+                return
+        for v in payload.values():
+            yield from iter_blob_shas(v)
+
+
+def copy_event_blobs(ev: "Event", src: Path, dest: Path) -> None:
+    """Copy the blobs one event references from `src` to `dest` (skipping
+    content that is already there — content addressing makes this idempotent)."""
+    for payload in (ev.request, ev.response, ev.error):
+        for sha in iter_blob_shas(payload):
+            if not (dest / sha).exists():
+                _write_blob(dest, (src / sha).read_bytes())
 
 
 def fingerprint(kind: str, name: str, request: Any) -> str:
@@ -378,14 +526,109 @@ class Event:
         return {"kind": self.kind, "name": self.name, "request": self.request}
 
 
+@dataclass(frozen=True)
+class EventMeta:
+    """The matching-relevant skeleton of one event: everything positional
+    matchers and the parallel matcher read, plus where the full line lives on
+    disk. ~200 bytes per event regardless of payload size — the lazy loading
+    path keeps only these in memory and hydrates full Events on demand."""
+
+    seq: int
+    kind: str
+    name: str
+    fingerprint: str
+    offset: int  # byte offset of the event line in the trace file
+    length: int  # byte length of the line (incl. newline)
+
+
+class LazyEventList(Sequence[Event]):
+    """Sequence view over a trace file's events, hydrating on access.
+
+    Presents the same surface as the eager `trace.events` list (index, slice,
+    len, iterate — plus the no-op `sort()` and in-memory `append()` the
+    session lifecycle uses), but holds only `EventMeta` skeletons; indexing
+    reads that one line back off disk (stateless `seek+read` per hydration,
+    so concurrent replay threads need no shared-handle lock) through a small
+    LRU. Iteration hydrates one event at a time — `rewind stats` over a
+    multi-GB trace runs in O(1) memory. Third-party Matcher implementations
+    that index `trace.events` keep working unchanged; ParallelMatcher runs on
+    the skeletons (`trace.metas`) so identity scans never hydrate bodies.
+    """
+
+    def __init__(self, path: Path, metas: list[EventMeta], cache_size: int = 64) -> None:
+        self._path = path
+        self._metas = metas
+        self._cache: dict[int, Event] = {}  # insertion-ordered: dict as LRU
+        self._cache_size = cache_size
+        # Live appends (a fork's in-flight bookkeeping) live in memory only.
+        self._tail: list[Event] = []
+
+    @property
+    def metas(self) -> list[EventMeta]:
+        return self._metas
+
+    def __len__(self) -> int:
+        return len(self._metas) + len(self._tail)
+
+    def _hydrate(self, i: int) -> Event:
+        cached = self._cache.get(i)
+        if cached is not None:
+            self._cache.pop(i)
+            self._cache[i] = cached  # refresh recency
+            return cached
+        m = self._metas[i]
+        with open(self._path, "rb") as f:
+            f.seek(m.offset)
+            raw = f.read(m.length)
+        ev = Event.from_dict(json.loads(raw))
+        if len(self._cache) >= self._cache_size:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[i] = ev
+        return ev
+
+    def __getitem__(self, i: "int | slice") -> Any:
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        n = len(self)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError(i)
+        if i < len(self._metas):
+            return self._hydrate(i)
+        return self._tail[i - len(self._metas)]
+
+    def __iter__(self) -> Iterator[Event]:
+        for i in range(len(self._metas)):
+            yield self._hydrate(i)
+        yield from self._tail
+
+    def append(self, ev: Event) -> None:
+        self._tail.append(ev)
+
+    def sort(self, *, key: Any = None) -> None:
+        # The skeleton scan already sorted by seq (and warned on gaps); a
+        # session close() sorting a lazy trace is a no-op unless live appends
+        # arrived, which only the in-memory tail needs.
+        self._tail.sort(key=lambda e: e.seq)
+
+
 @dataclass
 class Trace:
-    """An in-memory trace: header metadata plus ordered events."""
+    """An in-memory trace: header metadata plus ordered events.
 
-    version: int = FORMAT_VERSION
+    Plain traces are format v1. `blobs_threshold` being set marks a v2 trace
+    whose large payloads live content-addressed under `blob_dir`
+    (`<trace>.blobs/`); `blob_resolver()` hands replay a loud-on-missing
+    reader for them.
+    """
+
+    version: int = BASE_FORMAT_VERSION
     created_at: float = field(default_factory=time.time)
     meta: dict[str, Any] = field(default_factory=dict)
-    events: list[Event] = field(default_factory=list)
+    events: "list[Event] | LazyEventList" = field(default_factory=list)
+    blobs_threshold: "int | None" = None
+    blob_dir: "Path | None" = None
 
     def __len__(self) -> int:
         return len(self.events)
@@ -393,8 +636,19 @@ class Trace:
     def __iter__(self) -> Iterator[Event]:
         return iter(self.events)
 
+    @property
+    def metas(self) -> "Sequence[EventMeta | Event]":
+        """The matching skeleton: seq/kind/name/fingerprint per event, with no
+        payload bodies attached. On a lazily-opened trace these are EventMeta
+        records; on an eager trace the Events themselves serve (they expose
+        the same attributes). Identity scans (ParallelMatcher) run over this,
+        so they never hydrate bodies."""
+        if isinstance(self.events, LazyEventList):
+            return self.events.metas
+        return self.events
+
     def header(self) -> dict[str, Any]:
-        return {
+        header: dict[str, Any] = {
             "rewind_format": self.version,
             "created_at": self.created_at,
             # Route meta through the same fidelity ladder as events: this
@@ -406,6 +660,40 @@ class Trace:
             # fresh __rewind_literal__ layer every save and grow without bound.
             "meta": to_jsonable(self.meta, warn=False, _escape=False),
         }
+        if self.blobs_threshold is not None:
+            header["blobs"] = {"threshold": self.blobs_threshold}
+        return header
+
+    def blob_resolver(self) -> "Callable[[str], bytes] | None":
+        """A sha -> bytes reader over this trace's blob directory, or None for
+        traces without externalized content. Missing content fails LOUDLY: the
+        blob dir travels with the trace file, and a replay that silently
+        substituted None for an image would be a lie."""
+        if self.blob_dir is None:
+            return None
+        blob_dir = self.blob_dir
+
+        def resolve(sha: str) -> bytes:
+            p = blob_dir / sha
+            try:
+                return p.read_bytes()
+            except OSError as e:
+                raise TraceFormatError(
+                    f"missing blob {sha[:12]}… (expected at {p}): this trace "
+                    f"references externalized content — keep/move the "
+                    f"'{blob_dir.name}' directory alongside the trace file."
+                ) from e
+
+        return resolve
+
+    def _copy_blobs_to(self, dest: "str | Path") -> None:
+        """Copy every blob this trace's events reference into `dest`'s blob
+        directory (content-addressed: already-present blobs are skipped)."""
+        if self.blob_dir is None:
+            return
+        dest_dir = blob_dir_for(dest)
+        for ev in self.events:  # lazy traces hydrate one event at a time here
+            copy_event_blobs(ev, self.blob_dir, dest_dir)
 
     # -- persistence ----------------------------------------------------
 
@@ -414,6 +702,9 @@ class Trace:
             self.write_header(f)
             for ev in self.events:
                 write_event(f, ev)
+        # A v2 trace is (file + blob dir); a dump that left the blobs behind
+        # would produce a trace that fails loudly on first hydration.
+        self._copy_blobs_to(path)
 
     def write_header(self, f: io.TextIOBase) -> None:
         # default=repr mirrors write_event: a non-JSON value in meta (a Path,
@@ -426,6 +717,15 @@ class Trace:
         path = Path(path)
         if not path.exists():
             raise TraceFormatError(f"trace file not found: {path}")
+        if _is_gzipped(path):
+            # A compacted trace (`rewind compact`): same format, gzip'd.
+            try:
+                with gzip.open(path, "rt", encoding="utf-8") as gf:
+                    return cls._load_open(path, gf)
+            except (gzip.BadGzipFile, EOFError, UnicodeDecodeError) as e:
+                raise TraceFormatError(
+                    f"{path}: corrupt gzip trace: {e}"
+                ) from e
         with open(path, "r", encoding="utf-8") as f:
             try:
                 return cls._load_open(path, f)
@@ -435,16 +735,98 @@ class Trace:
                 ) from e
 
     @classmethod
-    def _load_open(cls, path: Path, f: io.TextIOBase) -> "Trace":
-        first = f.readline()
-        if not first.strip():
-            raise TraceFormatError(f"{path}: empty file, not a rewind trace")
-        try:
-            header = json.loads(first)
-        except json.JSONDecodeError as e:
-            raise TraceFormatError(f"{path}: invalid header line: {e}") from e
-        if not isinstance(header, dict):
-            raise TraceFormatError(f"{path}: header line is not a JSON object")
+    def open(cls, path: str | Path) -> "Trace":
+        """Open a trace LAZILY: one scan builds the per-event skeleton
+        (EventMeta) and byte offsets; payload bodies stay on disk and hydrate
+        on access (see LazyEventList). Same tolerance and warnings as `load`
+        (torn final line, seq gaps); memory is O(events), not O(bytes) --
+        which is what makes replaying a multi-GB inline-payload trace viable.
+        `replay()`/`fork()` and the CLI open traces this way.
+
+        Gzip'd (compacted) traces have no random access, so they fall back to
+        an eager load -- compaction is for archival traces, which are small."""
+        path = Path(path)
+        if not path.exists():
+            raise TraceFormatError(f"trace file not found: {path}")
+        if _is_gzipped(path):
+            return cls.load(path)
+        with open(path, "rb") as f:
+            first = f.readline()
+            if not first.strip():
+                raise TraceFormatError(f"{path}: empty file, not a rewind trace")
+            try:
+                header = json.loads(first)
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise TraceFormatError(f"{path}: invalid header line: {e}") from e
+            if not isinstance(header, dict):
+                raise TraceFormatError(f"{path}: header line is not a JSON object")
+            trace = cls._from_header(path, header)
+
+            metas: list[EventMeta] = []
+            offset = f.tell()
+            lineno = 1
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                lineno += 1
+                start, offset = offset, offset + len(line)
+                if not line.strip():
+                    continue
+                try:
+                    parsed = json.loads(line)
+                    if not isinstance(parsed, dict):
+                        raise TypeError("event line is not a JSON object")
+                    seq = parsed.get("seq")
+                    if not isinstance(seq, int) or isinstance(seq, bool):
+                        raise TypeError(
+                            f"event 'seq' must be an integer, got "
+                            f"{type(seq).__name__}"
+                        )
+                    for _f in ("kind", "name", "fingerprint"):
+                        if not isinstance(parsed.get(_f), str):
+                            raise TypeError(
+                                f"event {_f!r} must be a string, got "
+                                f"{type(parsed.get(_f)).__name__}"
+                            )
+                except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                    if line.endswith(b"\n"):
+                        raise TraceFormatError(
+                            f"{path}:{lineno}: corrupt event line"
+                        ) from None
+                    warnings.warn(
+                        f"{path}: truncated final line (recorder likely crashed "
+                        f"mid-write); loaded {len(metas)} complete events.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    break
+                metas.append(EventMeta(
+                    seq=seq, kind=parsed["kind"], name=parsed["name"],
+                    fingerprint=parsed["fingerprint"],
+                    offset=start, length=len(line),
+                ))
+        metas.sort(key=lambda m: m.seq)
+        for i, m in enumerate(metas):
+            if m.seq != i:
+                warnings.warn(
+                    f"{path}: event seqs are not contiguous (expected {i}, found "
+                    f"{m.seq}); an event is missing -- likely a concurrent run "
+                    f"that crashed mid-flight. Positional replay (strict/ordered) "
+                    f"will desync past this point; use match='parallel' or "
+                    f"re-record.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                break
+        trace.events = LazyEventList(path, metas)
+        return trace
+
+    @classmethod
+    def _from_header(cls, path: Path, header: dict[str, Any]) -> "Trace":
+        """Validate a parsed header and build the (event-less) Trace for it --
+        shared by the eager and lazy loaders so version gating, meta checks,
+        and blob-dir resolution can never drift apart."""
         if "rewind_format" not in header:
             raise TraceFormatError(f"{path}: missing 'rewind_format' in header")
         version = header["rewind_format"]
@@ -464,11 +846,34 @@ class Trace:
                 f"{path}: header 'meta' must be an object, got "
                 f"{type(meta).__name__}"
             )
-        trace = cls(
+        blobs = header.get("blobs")
+        threshold = blobs.get("threshold") if isinstance(blobs, dict) else None
+        return cls(
             version=version,
             created_at=header.get("created_at", 0.0),
             meta=meta,
+            blobs_threshold=threshold if isinstance(threshold, int) else None,
+            # Resolve the blob dir when the header declares the feature, or
+            # tolerantly when the directory simply exists next to the file.
+            blob_dir=(
+                blob_dir_for(path)
+                if isinstance(blobs, dict) or blob_dir_for(path).is_dir()
+                else None
+            ),
         )
+
+    @classmethod
+    def _load_open(cls, path: Path, f: io.TextIOBase) -> "Trace":
+        first = f.readline()
+        if not first.strip():
+            raise TraceFormatError(f"{path}: empty file, not a rewind trace")
+        try:
+            header = json.loads(first)
+        except json.JSONDecodeError as e:
+            raise TraceFormatError(f"{path}: invalid header line: {e}") from e
+        if not isinstance(header, dict):
+            raise TraceFormatError(f"{path}: header line is not a JSON object")
+        trace = cls._from_header(path, header)
         for lineno, line in enumerate(f, start=2):
             if not line.strip():
                 continue
@@ -536,5 +941,10 @@ def write_event(f: io.TextIOBase, ev: Event) -> None:
     """Append one event line and flush -- crash safety over throughput (v0)."""
     f.write(json.dumps(ev.to_dict(), separators=(",", ":"), default=repr) + "\n")
     f.flush()
+
+
+def _is_gzipped(path: Path) -> bool:
+    with open(path, "rb") as f:
+        return f.read(2) == b"\x1f\x8b"
 
 

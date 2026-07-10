@@ -45,6 +45,7 @@ from typing import Any, Awaitable, Callable, Iterator, cast
 from .errors import make_replayed_error
 from .matching import Matcher, get_matcher
 from .trace import (
+    FORMAT_VERSION,
     STREAM_ERROR_KEY,
     STREAM_KEY,
     STREAM_STEP_KEY,
@@ -53,6 +54,9 @@ from .trace import (
     Normalizer,
     Redactor,
     Trace,
+    blob_dir_for,
+    copy_event_blobs,
+    externalize_blobs,
     fingerprint,
     from_jsonable,
     to_jsonable,
@@ -234,6 +238,7 @@ class Session:
         write_path: str | Path | None = None,
         on_step: "Callable[[Event], None] | None" = None,
         break_at: int | None = None,
+        externalize: int | None = None,
     ) -> None:
         self.mode = mode
         self.trace = trace if trace is not None else Trace()
@@ -283,6 +288,15 @@ class Session:
         self._lock = threading.RLock()
         self._file: io.TextIOBase | None = None
         self._write_path = Path(write_path) if write_path else None
+        # Blob externalization (format v2): payloads >= this many bytes are
+        # stored content-addressed next to the WRITTEN file. Read-side blobs
+        # (serving a v2 trace) resolve via self.trace.blob_dir instead.
+        self._externalize = externalize
+        self._blob_write_dir = (
+            blob_dir_for(self._write_path)
+            if externalize is not None and self._write_path is not None
+            else None
+        )
 
     # -- lifecycle -------------------------------------------------------
 
@@ -479,9 +493,9 @@ class Session:
             # original class resolves, raises an instance catchable AS that class
             # so recorded error-recovery paths reproduce on replay.
             raise make_replayed_error(ev.error, ev.seq)
-        # Revive lossless markers (bytes) so the agent gets back the same type
-        # it recorded, not the on-disk marker dict.
-        return from_jsonable(ev.response)
+        # Revive lossless markers (bytes, externalized blobs) so the agent gets
+        # back the same value it recorded, not the on-disk marker dict.
+        return from_jsonable(ev.response, blobs=self.trace.blob_resolver())
 
     def _replay_or_live(self, kind: str, name: str, req: Any, fp: str) -> "tuple[bool, Event | None]":
         """REPLAY-mode decision, under lock. Returns (go_live, event):
@@ -628,6 +642,19 @@ class Session:
 
     def _append(self, ev: Event, live: bool) -> None:
         with self._lock:
+            if self._externalize is not None and self._blob_write_dir is not None:
+                # AFTER fingerprint (identity is over the full content) and
+                # AFTER redaction (the redactor saw the real payload): large
+                # leaves leave the event line for the content-addressed blob
+                # dir. Blobs are written before the event line, so a flushed
+                # line's blobs always exist on disk (crash ordering).
+                ev.request = externalize_blobs(
+                    ev.request, self._blob_write_dir, self._externalize
+                )
+                if ev.response is not None:
+                    ev.response = externalize_blobs(
+                        ev.response, self._blob_write_dir, self._externalize
+                    )
             if live:
                 self.new_events.append(ev)
             else:
@@ -719,13 +746,30 @@ def record(
     meta: dict[str, Any] | None = None,
     redact: Redactor | None = None,
     normalize: Normalizer | None = None,
+    externalize: int | None = None,
 ) -> Iterator[Session]:
     """Record a live run to `path`. Events are flushed per call (crash-safe).
 
     `normalize` drops volatile fields from each call's replay identity (pass the
     SAME function to `replay`/`fork`); `redact` scrubs stored payloads.
+    `externalize` (a byte threshold, e.g. 64_000) stores payload leaves at or
+    above it as content-addressed files under `<path>.blobs/` instead of inline
+    -- a repeated image is stored once -- and marks the trace format v2. Replay
+    identity is unaffected (fingerprints are computed over the full content);
+    the trace file must travel WITH its `.blobs/` directory.
     """
-    s = Session(Mode.RECORD, redact=redact, normalize=normalize, write_path=path)
+    if externalize is not None and externalize <= 0:
+        raise ValueError(f"externalize must be a positive byte threshold, got {externalize}")
+    s = Session(
+        Mode.RECORD, redact=redact, normalize=normalize, write_path=path,
+        externalize=externalize,
+    )
+    if externalize is not None:
+        # v2 is claimed only when the feature is on: plain recordings stay v1
+        # and remain readable by older rewinds.
+        s.trace.version = FORMAT_VERSION
+        s.trace.blobs_threshold = externalize
+        s.trace.blob_dir = blob_dir_for(path)
     if meta:
         s.trace.meta.update(meta)
     s.open_for_write()
@@ -766,7 +810,9 @@ def replay(
     with `record`/`fork` (pure replay records nothing, so it is only meaningful
     when the replay produces live events).
     """
-    trace = Trace.load(path)
+    # Lazy open: matching runs on the event skeleton; only served events'
+    # bodies are read back, so replay memory is O(events), not O(bytes).
+    trace = Trace.open(path)
     if break_at is not None and not 0 <= break_at < len(trace.events):
         raise ValueError(
             f"break_at={break_at} out of range: trace has {len(trace.events)} "
@@ -835,7 +881,7 @@ def fork(
     `redact` to scrub those live-suffix events before they touch disk, matching
     `record`'s guarantee (the shared prefix is copied verbatim from `path`).
     """
-    trace = Trace.load(path)
+    trace = Trace.open(path)
     if not 0 <= at <= len(trace.events):
         raise ValueError(
             f"fork point {at} out of range: trace has {len(trace.events)} events"
@@ -863,16 +909,26 @@ def fork(
         write_path=save_as,
         redact=redact,
         normalize=normalize,
+        # A fork of a v2 (externalized) trace keeps externalizing its live
+        # suffix at the parent's threshold, into the NEW file's blob dir.
+        externalize=trace.blobs_threshold if save_as is not None else None,
     )
     if save_as is not None:
         s.trace.meta = dict(trace.meta)
         s.trace.meta["forked_from"] = {"path": str(path), "at": at}
         s.open_for_write()
         # Preserve the shared prefix in the new file so a fork trace is
-        # itself replayable from step 0.
+        # itself replayable from step 0 -- one event at a time (a lazy parent
+        # hydrates each line and lets it go; a huge prefix never sits in RAM),
+        # and with the blobs the prefix references copied alongside (a fork
+        # trace must be self-contained next to its own file).
         assert s._file is not None  # open_for_write() ran: save_as is set
-        for ev in trace.events[:at]:
+        dest_blob_dir = blob_dir_for(save_as) if trace.blob_dir is not None else None
+        for i in range(at):
+            ev = trace.events[i]
             write_event(s._file, ev)
+            if dest_blob_dir is not None and trace.blob_dir is not None:
+                copy_event_blobs(ev, trace.blob_dir, dest_blob_dir)
     token = _current.set(s)
     # Reset provider-call depth for the NEW session: if this session is opened
     # while an outer patched-provider call is live (depth>0), its own provider

@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import textwrap
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 from .cli import _err_field, _fmt_ts, _ms, _preview, render_step
 from .trace import Event, Trace
@@ -41,7 +41,9 @@ _ENTERS = (KEY_ENTER, ord("\n"), ord("\r"))
 
 @dataclass
 class TuiState:
-    events: list[Event]
+    # A plain list, or a lazily-hydrating LazyEventList (rewind show on a big
+    # trace): the TUI only reads by index, so any Sequence works.
+    events: Sequence[Event]
     total: int
     order: list[int]  # indices into events currently visible (post-filter)
     sel: int  # index into order
@@ -58,7 +60,7 @@ class TuiState:
 # -- pure logic -------------------------------------------------------------
 
 
-def visible_order(events: list[Event], filter_text: str) -> list[int]:
+def visible_order(events: Sequence[Event], filter_text: str) -> list[int]:
     """Indices of events matching a case-insensitive substring over
     seq/kind/name/request-preview. Empty filter -> every index."""
     if not filter_text:

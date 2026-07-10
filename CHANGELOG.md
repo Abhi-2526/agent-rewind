@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.6.0 (unreleased)
+
+Scale: the trace-size ceiling was payload bytes (multimodal content re-sent
+every turn), not step count. Three additions, all optional and
+backward-compatible — plain recordings stay format v1:
+
+- Feature: **blob externalization** — `record(path, externalize=N)` stores
+  payload leaves ≥ N bytes as content-addressed files under
+  `<path>.blobs/<sha256>` with a marker in the event line. A repeated image
+  is stored ONCE: 200 turns re-sending a 1 MB image record as a 72 KB trace
+  plus one blob (vs ~200 MB inline; measured in tests/test_scale.py). Replay
+  identity is unchanged (fingerprints are computed over the full content,
+  before externalization and after redaction — the redactor always sees the
+  real payload). `fork(save_as=…)` copies the referenced blobs so fork traces
+  stay self-contained; `Trace.dump` does the same. Marks the trace format
+  **v2**; older rewinds reject it loudly instead of serving marker dicts, and
+  a missing blob raises a TraceFormatError naming the sha and expected path —
+  never a silent None. The user-sentinel escape ladder covers the new marker
+  (a user dict shaped like `{"__rewind_blob__": …}` round-trips verbatim).
+- Feature: **lazy trace loading** — `Trace.open(path)` scans once into a
+  ~200-byte-per-event skeleton (`EventMeta`) and hydrates full events on
+  access (stateless per-line reads + a small LRU, thread-safe). `replay()`,
+  `fork()`, and the CLI now open traces this way, so replay memory is
+  O(events) rather than O(bytes) — including for old v1 traces with inline
+  payloads. `ParallelMatcher` scans the skeletons, keeping identity matching
+  O(N) total hydrations instead of O(N²) (pinned by an instrumented test);
+  `trace.events` on a lazy trace is a full Sequence (`LazyEventList`), so
+  custom matchers and the TUI work unchanged. `Trace.load` keeps the eager
+  semantics.
+- Feature: **`rewind compact <trace>`** gzips a finished trace for archival
+  (repeated-history JSONL typically shrinks 10–50×); `Trace.load/open` sniff
+  the gzip magic and read `.rewind.gz` transparently (eagerly — no random
+  access into gzip). Live recording stays uncompressed: per-line flush is the
+  crash-safety guarantee. A compacted `run.rewind.gz` keeps resolving blobs
+  from `run.rewind.blobs/`.
+- Rejected (recorded so it isn't relitigated blind): **delta-encoding
+  requests** against the previous turn. It would break the format's stated
+  core properties — human-inspectable, git-diffable, torn-line tolerant (one
+  corrupt middle line would poison reconstruction of every later request) —
+  and blobs + compaction deliver the practical win without the semantic risk.
+
 ## 0.5.0 (unreleased)
 
 - Feature: **patch-time SDK self-checks** (`PatchGapWarning`, exported).
