@@ -75,6 +75,11 @@ DEFAULT_PRICES: dict[str, ModelPrice] = {
     "gpt-4.5": ModelPrice(75, 150),  # covers the -preview form
     "gpt-4o-mini": ModelPrice(0.15, 0.6),
     "gpt-4o": ModelPrice(2.5, 10),
+    # Embedding models: input-only billing (an embedding call has no output
+    # tokens; accounting records output 0 for them).
+    "text-embedding-3-small": ModelPrice(0.02, 0),
+    "text-embedding-3-large": ModelPrice(0.13, 0),
+    "text-embedding-ada-002": ModelPrice(0.1, 0),
     # GPT-4 Turbo and its dated -preview snapshots are $10/$30, distinct from
     # the original gpt-4 ($30/$60); list each so prefix matching doesn't fold
     # them onto the base gpt-4 key.
@@ -91,6 +96,9 @@ DEFAULT_PRICES: dict[str, ModelPrice] = {
     "o3-mini": ModelPrice(1.1, 4.4),
     "o3": ModelPrice(2, 8),
     "o4-mini": ModelPrice(1.1, 4.4),
+    "gemini-2.5-pro": ModelPrice(1.25, 10),
+    "gemini-2.5-flash": ModelPrice(0.3, 2.5),
+    "gemini-2.0-flash": ModelPrice(0.1, 0.4),
 }
 
 # Trailing provider-version suffix: a Vertex-style "@20251101" date tag.
@@ -242,9 +250,10 @@ def _input_tokens(usage: dict[str, Any], base: Any) -> int:
 
 
 def _tokens_from_usage(usage: Any) -> tuple[int, int] | None:
-    """Pull (input, output) from a single usage dict, tolerant of both the
-    OpenAI (`prompt_tokens`/`completion_tokens`) and Anthropic
-    (`input_tokens`/`output_tokens` + cache fields) schemas. Recorded
+    """Pull (input, output) from a single usage dict, tolerant of the OpenAI
+    (`prompt_tokens`/`completion_tokens`), Anthropic (`input_tokens`/
+    `output_tokens` + cache fields), and google-genai
+    (`prompt_token_count`/`candidates_token_count`) schemas. Recorded
     `total_tokens` is ignored: total is always input+output for one consistent
     definition."""
     if not isinstance(usage, dict):
@@ -252,9 +261,13 @@ def _tokens_from_usage(usage: Any) -> tuple[int, int] | None:
     inp = usage.get("input_tokens")
     if inp is None:
         inp = usage.get("prompt_tokens")
+    if inp is None:
+        inp = usage.get("prompt_token_count")
     out = usage.get("output_tokens")
     if out is None:
         out = usage.get("completion_tokens")
+    if out is None:
+        out = usage.get("candidates_token_count")
     if inp is None and out is None:
         return None
     return (_input_tokens(usage, inp), _int(out))
@@ -280,7 +293,7 @@ def _tokens_from_stream(chunks: list[Any]) -> tuple[int, int] | None:
         t = c.get("type")
         if t in ("message_start", "message_delta"):
             continue  # anthropic events: handled below
-        u = _tokens_from_usage(c.get("usage"))
+        u = _tokens_from_usage(c.get("usage") or c.get("usage_metadata"))
         if u is None and t == "response.completed":
             # OpenAI Responses API stream (what the Agents SDK records): the
             # terminal event nests the full Response object, so usage rides at
@@ -324,7 +337,8 @@ def extract_usage(event: Event) -> tuple[int, int] | None:
     chunks = resp.get(STREAM_KEY)
     if isinstance(chunks, list):
         return _tokens_from_stream(chunks)
-    return _tokens_from_usage(resp.get("usage"))
+    # google-genai responses carry usage under `usage_metadata`, not `usage`.
+    return _tokens_from_usage(resp.get("usage") or resp.get("usage_metadata"))
 
 
 def account(trace: Trace, *, prices: dict[str, ModelPrice] | None = None) -> Accounting:

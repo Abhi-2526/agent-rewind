@@ -508,6 +508,15 @@ def _clean_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_RAW_RESPONSE_VALUES = frozenset({"true", "raw"})
+# openai's `to_raw_response_wrapper` stamps "true"; Groq/Together/Fireworks's
+# (a newer Stainless codegen template, confirmed by reading all four SDKs'
+# `to_raw_response_wrapper` source) stamps "raw" instead -- same header name,
+# same wire-level meaning ("give me the raw response, I'll .parse() it
+# myself"), different literal value. Accept both so one surface definition
+# covers every Stainless-generated SDK without a per-provider override.
+
+
 def _is_raw_request(kwargs: dict[str, Any]) -> bool:
     """Detect `client.with_raw_response.create(...)` invocations.
 
@@ -518,7 +527,7 @@ def _is_raw_request(kwargs: dict[str, Any]) -> bool:
     """
     return (kwargs.get("extra_headers") or {}).get(
         "X-Stainless-Raw-Response"
-    ) == "true"
+    ) in _RAW_RESPONSE_VALUES
 
 
 def _is_streaming_raw_request(kwargs: dict[str, Any]) -> bool:
@@ -649,6 +658,30 @@ def _type_label(provider: str, type_: Any) -> str:
     return f"{provider} {getattr(type_, '__name__', None) or str(type_)}"
 
 
+def _check_type_canary(provider: str, module: str, type_name: str) -> None:
+    """Type-import canary for plain-pydantic SDKs.
+
+    Stainless/Fern SDKs get `_check_revival_canary` (their lenient
+    `construct_type` is the dependency); SDKs whose revival is a plain
+    `Model.model_validate` depend only on the TYPE being importable -- warn at
+    patch time when it is gone, instead of a first-replay surprise."""
+    import importlib
+
+    try:
+        mod = importlib.import_module(module)
+        ok = isinstance(getattr(mod, type_name, None), type)
+    except Exception:
+        ok = False
+    if not ok:
+        _warn_patch_gap(
+            f"{provider}:type:{module}.{type_name}",
+            f"{module}.{type_name} is unavailable in the installed {provider} "
+            f"SDK; recording works, but replayed responses will degrade to "
+            f"plain dicts (a ReviveFallbackWarning will fire). The SDK layout "
+            f"moved -- check for a newer rewind release.",
+        )
+
+
 def _construct_openai(type_: Any, data: Any) -> Any:
     """Build an openai SDK model from recorded JSON the SAME lenient way the SDK
     builds it from an HTTP body -- via `openai._models.construct_type`, which
@@ -674,6 +707,30 @@ def _construct_openai(type_: Any, data: Any) -> Any:
             return type_.model_validate(data)
         except Exception:
             return _revive_fallback(_type_label("openai", type_), data)
+
+
+def _construct_stainless(module_name: str, type_: Any, data: Any) -> Any:
+    """`_construct_openai`, generalized to any Stainless-generated SDK.
+
+    Groq, Together AI, and Fireworks are each Stainless clones of the exact
+    same architecture openai's own SDK uses (confirmed by inspection: each
+    ships `<module>._models.construct_type(type_=, value=)` with the identical
+    signature) -- so ONE helper drives all of them rather than three
+    near-duplicates of `_construct_openai`. Each provider's OWN
+    `<module>._models` is used (not openai's), since the lenient tolerance
+    they provide is specific to that SDK's own generated types."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        import importlib
+
+        construct_type = importlib.import_module(f"{module_name}._models").construct_type
+        return construct_type(type_=type_, value=data)
+    except Exception:
+        try:
+            return type_.model_validate(data)
+        except Exception:
+            return _revive_fallback(_type_label(module_name, type_), data)
 
 
 def _revive_openai(openai_mod: Any, data: dict[str, Any]) -> Any:
@@ -789,6 +846,31 @@ def _revive_openai_response_parsed(data: dict[str, Any], kwargs: dict[str, Any])
         )
     except Exception:
         return _revive_openai_response(data)
+
+
+def _revive_openai_embeddings(data: Any) -> Any:
+    """Recorded JSON -> openai.types.CreateEmbeddingResponse (best effort)."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        from openai.types import CreateEmbeddingResponse  # type: ignore[import-not-found]
+
+        return _construct_openai(CreateEmbeddingResponse, data)
+    except Exception:
+        return _revive_fallback("openai CreateEmbeddingResponse", data)
+
+
+def _revive_litellm_embedding(litellm_mod: Any, data: Any) -> Any:
+    """Recorded JSON -> litellm.EmbeddingResponse (best effort)."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        return litellm_mod.EmbeddingResponse.model_validate(data)
+    except Exception:
+        try:
+            return litellm_mod.EmbeddingResponse(**data)
+        except Exception:
+            return _revive_fallback("litellm EmbeddingResponse", data)
 
 
 def _revive_litellm(litellm_mod: Any, data: dict[str, Any]) -> Any:
@@ -950,6 +1032,10 @@ class _Surface:
     dump_response: "Callable[[Any], Any] | None" = None
     # False for surfaces that never take stream=True (the .parse() helpers).
     supports_stream: bool = True
+    # True for INHERENTLY-streaming methods (mistral chat.stream, cohere
+    # chat_stream, gemini generate_content_stream): the call itself is the
+    # stream -- there is no stream=True kwarg to key on.
+    stream_method: bool = False
     # False for module-level functions with no raw-response wrapper (litellm):
     # skips the streaming-raw guard and the raw branch entirely.
     has_raw: bool = True
@@ -974,7 +1060,7 @@ def _build_sync_wrapper(original: Any, s: _Surface) -> Any:
             return run_live()
         request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
         raw = s.has_raw and _is_raw_request(kwargs)
-        if s.supports_stream and kwargs.get("stream"):
+        if s.supports_stream and (s.stream_method or kwargs.get("stream")):
             handled = stream_intercept("llm", s.event_name, request)
             if handled is None:  # no session: fully transparent passthrough
                 return run_live()
@@ -1063,7 +1149,7 @@ def _build_async_wrapper(original: Any, s: _Surface) -> Any:
             return await run_live()
         request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
         raw = s.has_raw and _is_raw_request(kwargs)
-        if s.supports_stream and kwargs.get("stream"):
+        if s.supports_stream and (s.stream_method or kwargs.get("stream")):
             handled = stream_intercept("llm", s.event_name, request)
             if handled is None:
                 return await run_live()
@@ -1076,10 +1162,13 @@ def _build_async_wrapper(original: Any, s: _Surface) -> Any:
                 )
             else:
                 # See the sync builder: depth guard so a nested patched
-                # provider's stream isn't recorded twice.
+                # provider's stream isn't recorded twice. Some SDKs' streaming
+                # methods are plain functions returning an async iterable
+                # rather than coroutines -- await only what is awaitable.
                 token = _provider_depth.set(1)
                 try:
-                    res = await run_live()
+                    maybe = original(*call_args, **kwargs)
+                    res = await maybe if inspect.isawaitable(maybe) else maybe
                 except Exception as e:
                     payload.finalize(error=e, at_open=True)
                     raise
@@ -1127,6 +1216,58 @@ def _build_async_wrapper(original: Any, s: _Surface) -> Any:
     return patched
 
 
+def _build_async_gen_wrapper(original: Any, s: _Surface) -> Any:
+    """Wrapper for stream_method surfaces whose ASYNC original is an
+    async-generator function (cohere's AsyncClientV2.chat_stream): callers
+    write `async for e in client.chat_stream(...)` with NO await, so the
+    patched method must stay a plain callable returning an async iterable --
+    an `async def` wrapper would break that calling convention. Interception
+    runs lazily on first iteration, exactly like the real async generator
+    defers its body."""
+
+    @functools.wraps(original)
+    def patched(*call_args: Any, **kwargs: Any) -> Any:
+        args = call_args[1:] if s.bound else call_args
+        request = {"args": list(args), "kwargs": _clean_kwargs(kwargs)}
+
+        async def gen() -> Any:
+            handled = stream_intercept("llm", s.event_name, request)
+            if handled is None:  # no session (or nested provider): passthrough
+                async for c in original(*call_args, **kwargs):
+                    yield c
+                return
+            tag, payload = handled
+            if tag == "replay":
+                assert s.revive_chunk is not None
+                replay_stream = AsyncReplayStream(
+                    (s.revive_chunk(c) for c in _stream_chunks(payload, s.event_name)),
+                    error=_stream_error(payload), step=_stream_step(payload),
+                )
+                async for c in replay_stream:
+                    yield c
+                return
+            token = _provider_depth.set(1)
+            try:
+                res = original(*call_args, **kwargs)
+                if inspect.isawaitable(res):
+                    res = await res
+            except Exception as e:
+                payload.finalize(error=e, at_open=True)
+                raise
+            finally:
+                _provider_depth.reset(token)
+            rec = AsyncRecordingStream(res, payload, _dump_chunk)
+            try:
+                async for c in rec:
+                    yield c
+            finally:
+                await rec.close()  # idempotent; aborts + finalizes early exits
+
+        return gen()
+
+    return patched
+
+
 def _install_surface(
     undos: "list[Callable[[], None]]", target: Any, attr: str,
     surface: _Surface, *, is_async: bool, gap: "str | None" = None,
@@ -1148,7 +1289,16 @@ def _install_surface(
                 f"layout moved -- check for a newer rewind release.",
             )
         return
-    build = _build_async_wrapper if is_async else _build_sync_wrapper
+    build: Callable[[Any, _Surface], Any]
+    if (
+        is_async
+        and surface.stream_method
+        and inspect.isasyncgenfunction(inspect.unwrap(getattr(target, attr)))
+    ):
+        # async-generator original: preserve the no-await calling convention.
+        build = _build_async_gen_wrapper
+    else:
+        build = _build_async_wrapper if is_async else _build_sync_wrapper
     undos.append(_install_patch(target, attr, lambda orig: build(orig, surface)))
 
 
@@ -1188,6 +1338,7 @@ def patch_openai() -> Callable[[], None]:
 
     _patch_openai_parse(openai, completions_mod, undos)
     _patch_openai_responses(openai, undos)
+    _patch_openai_embeddings(openai, undos)
     _check_revival_canary("openai", "openai._models")
 
     def unpatch() -> None:
@@ -1560,6 +1711,44 @@ def _patch_openai_parse(
     )
 
 
+def _patch_openai_embeddings(openai: Any, undos: "list[Callable[[], None]]") -> None:
+    """Patch `client.embeddings.create` (sync + async, incl. with_raw_response).
+
+    Embeddings are the retrieval half of most agents; previously they were
+    unrecorded, so a replayed RAG agent silently embedded LIVE. Never streams.
+    Class-level, so Azure OpenAI and every OpenAI-compatible embeddings
+    endpoint driven through the openai SDK are covered for free. Recorded
+    under kind="llm" so token accounting counts the (input-only) usage."""
+    try:
+        import importlib
+
+        emb_mod = importlib.import_module("openai.resources.embeddings")
+    except Exception:
+        # Embeddings have shipped since openai 1.0: absence means the layout
+        # moved, not an old SDK -- say so at patch time.
+        _warn_patch_gap(
+            "openai:embeddings-module",
+            "could not import openai.resources.embeddings: embeddings calls "
+            "will be neither recorded nor replayed. The SDK layout moved -- "
+            "check for a newer rewind release.",
+        )
+        return
+    embeddings_create = _Surface(
+        event_name="openai.embeddings.create",
+        revive=lambda d, kw: _revive_openai_embeddings(d),
+        supports_stream=False,
+        dump_raw=_dump,
+    )
+    _install_surface(
+        undos, getattr(emb_mod, "Embeddings", None), "create",
+        embeddings_create, is_async=False, gap="openai embeddings.create",
+    )
+    _install_surface(
+        undos, getattr(emb_mod, "AsyncEmbeddings", None), "create",
+        embeddings_create, is_async=True, gap="openai embeddings.create",
+    )
+
+
 # -- litellm ------------------------------------------------------------------
 
 
@@ -1591,6 +1780,646 @@ def patch_litellm() -> Callable[[], None]:
         dataclasses.replace(litellm_surface, event_name="litellm.acompletion"),
         is_async=True, gap="litellm.acompletion",
     )
+    embedding_surface = _Surface(
+        event_name="litellm.embedding",
+        revive=lambda d, kw: _revive_litellm_embedding(litellm, d),
+        supports_stream=False,  # embeddings never stream
+        has_raw=False,
+        bound=False,
+    )
+    _install_surface(
+        undos, litellm, "embedding", embedding_surface, is_async=False,
+        gap="litellm.embedding",
+    )
+    _install_surface(
+        undos, litellm, "aembedding",
+        dataclasses.replace(embedding_surface, event_name="litellm.aembedding"),
+        is_async=True, gap="litellm.aembedding",
+    )
+    _check_type_canary("litellm", "litellm", "EmbeddingResponse")
+
+    def unpatch() -> None:
+        for undo in reversed(undos):
+            undo()
+
+    return unpatch
+
+
+# -- gemini (google-genai, the unified SDK; NOT legacy google-generativeai) -----
+
+
+def _construct_genai(type_name: str, data: Any) -> Any:
+    """Recorded JSON -> a google-genai pydantic model (best effort). Plain
+    pydantic v2 with extra='forbid': `model_validate` round-trips our own
+    dumps exactly; genuine version drift degrades to the dict with the usual
+    loud warning."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        from google.genai import types as genai_types  # type: ignore[import-not-found]
+
+        return getattr(genai_types, type_name).model_validate(data)
+    except Exception:
+        return _revive_fallback(f"gemini {type_name}", data)
+
+
+def patch_gemini() -> Callable[[], None]:
+    """Intercept the google-genai SDK (`from google import genai` -- the
+    unified SDK that also serves Vertex; the legacy `google-generativeai`
+    package is NOT covered). Returns an unpatch().
+
+    Patches `Models`/`AsyncModels` `generate_content`,
+    `generate_content_stream` (an inherently-streaming method), and
+    `embed_content`. Replay revives the typed pydantic models.
+    """
+    try:
+        import google.genai.models as genai_models  # type: ignore[import-not-found]
+    except ImportError as e:
+        raise ImportError(
+            "patch_gemini() requires the `google-genai` package"
+        ) from e
+
+    undos: list[Callable[[], None]] = []
+    sync_cls = getattr(genai_models, "Models", None)
+    async_cls = getattr(genai_models, "AsyncModels", None)
+
+    generate_surface = _Surface(
+        event_name="gemini.models.generate_content",
+        revive=lambda d, kw: _construct_genai("GenerateContentResponse", d),
+        supports_stream=False,  # streaming is generate_content_stream()
+        has_raw=False,
+    )
+    stream_surface = _Surface(
+        event_name="gemini.models.generate_content_stream",
+        revive=lambda d, kw: d,  # stream-only surface: the plain path never runs
+        revive_chunk=lambda c: _construct_genai("GenerateContentResponse", c),
+        stream_method=True,
+        has_raw=False,
+    )
+    embed_surface = _Surface(
+        event_name="gemini.models.embed_content",
+        revive=lambda d, kw: _construct_genai("EmbedContentResponse", d),
+        supports_stream=False,
+        has_raw=False,
+    )
+    for target, is_async in ((sync_cls, False), (async_cls, True)):
+        mode = "async " if is_async else ""
+        _install_surface(
+            undos, target, "generate_content", generate_surface,
+            is_async=is_async, gap=f"gemini {mode}models.generate_content",
+        )
+        _install_surface(
+            undos, target, "generate_content_stream", stream_surface,
+            is_async=is_async, gap=f"gemini {mode}models.generate_content_stream",
+        )
+        _install_surface(
+            undos, target, "embed_content", embed_surface,
+            is_async=is_async, gap=f"gemini {mode}models.embed_content",
+        )
+
+    _check_type_canary("gemini", "google.genai.types", "GenerateContentResponse")
+
+    def unpatch() -> None:
+        for undo in reversed(undos):
+            undo()
+
+    return unpatch
+
+
+# -- cohere ---------------------------------------------------------------------
+
+
+def _construct_cohere(type_name: str, data: Any) -> Any:
+    """Recorded JSON -> a cohere (Fern-generated) model, the SAME lenient way
+    the SDK parses wire responses: `cohere.core.unchecked_base_model.
+    construct_type` tolerates omitted/extra fields across SDK versions.
+    Degrades to model_validate, then the raw dict with a loud warning --
+    mirroring `_construct_openai`."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        import cohere  # type: ignore[import-not-found]
+
+        type_ = getattr(cohere, type_name)
+    except Exception:
+        return _revive_fallback(f"cohere {type_name}", data)
+    try:
+        from cohere.core.unchecked_base_model import (  # type: ignore[import-not-found]
+            construct_type,
+        )
+
+        return construct_type(type_=type_, object_=data)
+    except Exception:
+        try:
+            return type_.model_validate(data)
+        except Exception:
+            return _revive_fallback(f"cohere {type_name}", data)
+
+
+def _construct_cohere_v1_embed(data: Any) -> Any:
+    """Recorded JSON -> the legacy v1 embed response, which -- unlike V2's
+    (where `embedding_types` is a REQUIRED param, so the shape is fixed) --
+    varies by whether the caller passed `embedding_types`: omitting it (the
+    common case) returns `EmbeddingsFloatsEmbedResponse`, passing it returns
+    `EmbeddingsByTypeEmbedResponse`. Both carry a `response_type` literal
+    discriminator that round-trips through model_dump, so construct_type's
+    own Union handling picks the right one from the recorded data alone --
+    no request-shape inspection needed."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        from typing import Union
+
+        import cohere.types as cohere_types  # type: ignore[import-not-found]
+        from cohere.core.unchecked_base_model import (  # type: ignore[import-not-found]
+            construct_type,
+        )
+
+        # `construct_type`'s stub types `type_` as `type[Any]`; a runtime
+        # Union special form is not one, but the real implementation accepts
+        # (and discriminates) it -- verified against the installed SDK. Route
+        # through Any so the static type doesn't fight the proven runtime
+        # behavior, mirroring `type_: Any` on every other _construct_* here.
+        union: Any = Union[
+            cohere_types.EmbeddingsFloatsEmbedResponse,
+            cohere_types.EmbeddingsByTypeEmbedResponse,
+        ]
+        result = construct_type(type_=union, object_=data)
+        if result is None:  # discriminator didn't match either arm
+            raise ValueError("cohere v1 embed union did not discriminate")
+        return result
+    except Exception:
+        return _revive_fallback("cohere v1 embed response", data)
+
+
+def patch_cohere() -> Callable[[], None]:
+    """Intercept the Cohere SDK (cohere>=5): both the v2 API and the legacy
+    v1 API. Returns an unpatch().
+
+    Patches `ClientV2`/`AsyncClientV2` `chat`, `chat_stream`, `embed`, and
+    `rerank` -- the methods live directly on the (Fern-generated) client
+    classes. `chat_stream` is an inherently-streaming method; the async one is
+    an async GENERATOR, and the patch preserves its no-await calling
+    convention. Replay revives the typed models via the SDK's own lenient
+    `construct_type`.
+
+    Also patches legacy `Client`/`AsyncClient` `embed` and `rerank` --
+    genuinely SEPARATE methods from V2's (confirmed: neither inherited nor
+    shared), still the integration path for older agent code (e.g. LangChain's
+    `CohereEmbeddings` historically wraps v1's `Client.embed`). v1's embed
+    response shape depends on whether `embedding_types` was passed; see
+    `_construct_cohere_v1_embed`. v1 `chat`/`chat_stream` are deliberately NOT
+    covered here -- a deprecated endpoint, out of scope for this pass.
+    """
+    try:
+        import cohere  # type: ignore[import-not-found]
+    except ImportError as e:
+        raise ImportError("patch_cohere() requires the `cohere` package") from e
+
+    undos: list[Callable[[], None]] = []
+    sync_cls = getattr(cohere, "ClientV2", None)
+    async_cls = getattr(cohere, "AsyncClientV2", None)
+
+    chat_surface = _Surface(
+        event_name="cohere.chat",
+        revive=lambda d, kw: _construct_cohere("ChatResponse", d),
+        supports_stream=False,  # streaming is chat_stream(), its own method
+        has_raw=False,
+    )
+    stream_surface = _Surface(
+        event_name="cohere.chat_stream",
+        revive=lambda d, kw: d,  # stream-only surface: the plain path never runs
+        revive_chunk=lambda c: _construct_cohere("StreamedChatResponseV2", c),
+        stream_method=True,
+        has_raw=False,
+    )
+    embed_surface = _Surface(
+        event_name="cohere.embed",
+        revive=lambda d, kw: _construct_cohere("EmbedByTypeResponse", d),
+        supports_stream=False,
+        has_raw=False,
+    )
+    rerank_surface = _Surface(
+        event_name="cohere.rerank",
+        revive=lambda d, kw: _construct_cohere("V2RerankResponse", d),
+        supports_stream=False,
+        has_raw=False,
+    )
+    for target, is_async in ((sync_cls, False), (async_cls, True)):
+        mode = "async " if is_async else ""
+        _install_surface(
+            undos, target, "chat", chat_surface, is_async=is_async,
+            gap=f"cohere {mode}chat",
+        )
+        _install_surface(
+            undos, target, "chat_stream", stream_surface, is_async=is_async,
+            gap=f"cohere {mode}chat_stream",
+        )
+        _install_surface(
+            undos, target, "embed", embed_surface, is_async=is_async,
+            gap=f"cohere {mode}embed",
+        )
+        _install_surface(
+            undos, target, "rerank", rerank_surface, is_async=is_async,
+            gap=f"cohere {mode}rerank",
+        )
+
+    # Legacy v1 API: Client/AsyncClient. embed/rerank are NOT shadowed as
+    # instance attributes by v1's __init__ (only chat/chat_stream are, which
+    # this patch deliberately skips), so a plain class-level install suffices
+    # -- no __init__ rewrap needed here, unlike the V2 chat surfaces above.
+    v1_sync_cls = getattr(cohere, "Client", None)
+    v1_async_cls = getattr(cohere, "AsyncClient", None)
+    v1_embed_surface = _Surface(
+        event_name="cohere.v1.embed",
+        revive=lambda d, kw: _construct_cohere_v1_embed(d),
+        supports_stream=False,
+        has_raw=False,
+    )
+    v1_rerank_surface = _Surface(
+        event_name="cohere.v1.rerank",
+        revive=lambda d, kw: _construct_cohere("RerankResponse", d),
+        supports_stream=False,
+        has_raw=False,
+    )
+    for target, is_async in ((v1_sync_cls, False), (v1_async_cls, True)):
+        mode = "async " if is_async else ""
+        _install_surface(
+            undos, target, "embed", v1_embed_surface, is_async=is_async,
+            gap=f"cohere v1 {mode}embed",
+        )
+        _install_surface(
+            undos, target, "rerank", v1_rerank_surface, is_async=is_async,
+            gap=f"cohere v1 {mode}rerank",
+        )
+
+    _check_revival_canary("cohere", "cohere.core.unchecked_base_model")
+
+    def unpatch() -> None:
+        for undo in reversed(undos):
+            undo()
+
+    return unpatch
+
+
+# -- mistral --------------------------------------------------------------------
+
+
+def _mistral_modules() -> "tuple[Any, Any, Any]":
+    """(chat_module, embeddings_module, models_module) across SDK layouts:
+    mistralai>=2 nests everything under `mistralai.client.*` (the top level is
+    a namespace package); 1.x was flat. Raises ImportError when neither
+    layout resolves."""
+    import importlib
+
+    for base in ("mistralai.client", "mistralai"):
+        try:
+            chat = importlib.import_module(base + ".chat")
+            emb = importlib.import_module(base + ".embeddings")
+            models = importlib.import_module(base + ".models")
+            return chat, emb, models
+        except ImportError:
+            continue
+    raise ImportError("could not locate the mistralai chat/embeddings modules")
+
+
+def _construct_mistral(type_name: str, data: Any) -> Any:
+    """Recorded JSON -> a mistralai pydantic model (best effort). The SDK is
+    plain pydantic v2 -- no Stainless-style lenient construct_type -- so
+    revival is `model_validate` with the usual loud dict fallback."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        _, _, models = _mistral_modules()
+        return getattr(models, type_name).model_validate(data)
+    except Exception:
+        return _revive_fallback(f"mistral {type_name}", data)
+
+
+def patch_mistral() -> Callable[[], None]:
+    """Intercept the Mistral SDK (mistralai>=1). Returns an unpatch().
+
+    Speakeasy layout: async variants are `*_async` METHODS on the same
+    classes (no Async* twins), and `chat.stream()` is an inherently-streaming
+    method (`stream_method=True`) rather than a stream=True kwarg. Covers
+    `chat.complete`/`chat.stream` (+ `_async`) and `embeddings.create`
+    (+ `_async`); replay revives the typed pydantic models.
+    """
+    try:
+        chat_mod, emb_mod, models_mod = _mistral_modules()
+    except ImportError as e:
+        raise ImportError("patch_mistral() requires the `mistralai` package") from e
+
+    undos: list[Callable[[], None]] = []
+    chat_cls = getattr(chat_mod, "Chat", None)
+    emb_cls = getattr(emb_mod, "Embeddings", None)
+
+    complete_surface = _Surface(
+        event_name="mistral.chat.complete",
+        revive=lambda d, kw: _construct_mistral("ChatCompletionResponse", d),
+        supports_stream=False,  # streaming is chat.stream(), its own method
+        has_raw=False,
+    )
+    _install_surface(
+        undos, chat_cls, "complete", complete_surface, is_async=False,
+        gap="mistral chat.complete",
+    )
+    _install_surface(
+        undos, chat_cls, "complete_async", complete_surface, is_async=True,
+        gap="mistral chat.complete_async",
+    )
+
+    stream_surface = _Surface(
+        event_name="mistral.chat.stream",
+        revive=lambda d, kw: d,  # stream-only surface: the plain path never runs
+        revive_chunk=lambda c: _construct_mistral("CompletionEvent", c),
+        stream_method=True,
+        has_raw=False,
+    )
+    _install_surface(
+        undos, chat_cls, "stream", stream_surface, is_async=False,
+        gap="mistral chat.stream",
+    )
+    _install_surface(
+        undos, chat_cls, "stream_async", stream_surface, is_async=True,
+        gap="mistral chat.stream_async",
+    )
+
+    embeddings_surface = _Surface(
+        event_name="mistral.embeddings.create",
+        revive=lambda d, kw: _construct_mistral("EmbeddingResponse", d),
+        supports_stream=False,
+        has_raw=False,
+    )
+    _install_surface(
+        undos, emb_cls, "create", embeddings_surface, is_async=False,
+        gap="mistral embeddings.create",
+    )
+    _install_surface(
+        undos, emb_cls, "create_async", embeddings_surface, is_async=True,
+        gap="mistral embeddings.create_async",
+    )
+
+    _check_type_canary("mistral", models_mod.__name__, "ChatCompletionResponse")
+
+    def unpatch() -> None:
+        for undo in reversed(undos):
+            undo()
+
+    return unpatch
+
+
+# -- openai-shaped SDKs (Groq, Together AI, Fireworks): Stainless clones of --
+# -- the exact same architecture openai's own SDK uses -- Completions/       --
+# -- AsyncCompletions (or ...Resource-suffixed), with_raw_response,          --
+# -- <module>._models.construct_type(type_=, value=). Each patcher is a thin --
+# -- instantiation of the SAME _Surface/_install_surface machinery already   --
+# -- driving patch_openai(); only the module name, class-attribute naming,   --
+# -- and response type paths differ per provider (confirmed by inspection,  --
+# -- not assumed -- e.g. Together suffixes every resource class with        --
+# -- "Resource" and Fireworks ships no embeddings module at all).            --
+
+
+def _revive_groq(data: Any) -> Any:
+    try:
+        from groq.types.chat import ChatCompletion  # type: ignore[import-not-found]
+
+        return _construct_stainless("groq", ChatCompletion, data)
+    except Exception:
+        return _revive_fallback("groq ChatCompletion", data)
+
+
+def _revive_groq_chunk(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    try:
+        from groq.types.chat import ChatCompletionChunk  # type: ignore[import-not-found]
+
+        return _construct_stainless("groq", ChatCompletionChunk, data)
+    except Exception:
+        return _revive_fallback("groq ChatCompletionChunk", data)
+
+
+def _revive_groq_embeddings(data: Any) -> Any:
+    try:
+        from groq.types import CreateEmbeddingResponse  # type: ignore[import-not-found]
+
+        return _construct_stainless("groq", CreateEmbeddingResponse, data)
+    except Exception:
+        return _revive_fallback("groq CreateEmbeddingResponse", data)
+
+
+def patch_groq() -> Callable[[], None]:
+    """Intercept the Groq SDK (groq>=1). Returns an unpatch().
+
+    Patches `Completions`/`AsyncCompletions` `.create` (incl. `stream=True`
+    and `with_raw_response`) and `Embeddings`/`AsyncEmbeddings` `.create` --
+    the exact same class/attribute names openai's own SDK uses, since Groq is
+    a Stainless clone of it. Class-level, so any `Groq`/`AsyncGroq` client
+    (any `base_url`) is covered.
+    """
+    try:
+        import groq  # type: ignore[import-not-found]
+    except ImportError as e:
+        raise ImportError("patch_groq() requires the `groq` package") from e
+
+    undos: list[Callable[[], None]] = []
+    completions_mod = groq.resources.chat.completions
+    chat_create = _Surface(
+        event_name="groq.chat.completions.create",
+        revive=lambda d, kw: _revive_groq(d),
+        revive_chunk=_revive_groq_chunk,
+        dump_raw=_dump,
+    )
+    _install_surface(
+        undos, completions_mod.Completions, "create", chat_create, is_async=False,
+        gap="groq chat.completions.create",
+    )
+    _install_surface(
+        undos, getattr(completions_mod, "AsyncCompletions", None), "create",
+        chat_create, is_async=True, gap="groq chat.completions.create",
+    )
+
+    try:
+        import importlib
+
+        emb_mod = importlib.import_module("groq.resources.embeddings")
+        embeddings_create = _Surface(
+            event_name="groq.embeddings.create",
+            revive=lambda d, kw: _revive_groq_embeddings(d),
+            supports_stream=False,
+            dump_raw=_dump,
+        )
+        _install_surface(
+            undos, getattr(emb_mod, "Embeddings", None), "create", embeddings_create,
+            is_async=False, gap="groq embeddings.create",
+        )
+        _install_surface(
+            undos, getattr(emb_mod, "AsyncEmbeddings", None), "create", embeddings_create,
+            is_async=True, gap="groq embeddings.create",
+        )
+    except ImportError:
+        pass  # embeddings module absent: an old SDK, not a moved layout
+
+    _check_revival_canary("groq", "groq._models")
+
+    def unpatch() -> None:
+        for undo in reversed(undos):
+            undo()
+
+    return unpatch
+
+
+def _revive_together(data: Any) -> Any:
+    try:
+        from together.types.chat import ChatCompletion  # type: ignore[import-not-found]
+
+        return _construct_stainless("together", ChatCompletion, data)
+    except Exception:
+        return _revive_fallback("together ChatCompletion", data)
+
+
+def _revive_together_chunk(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    try:
+        from together.types.chat import ChatCompletionChunk  # type: ignore[import-not-found]
+
+        return _construct_stainless("together", ChatCompletionChunk, data)
+    except Exception:
+        return _revive_fallback("together ChatCompletionChunk", data)
+
+
+def _revive_together_embeddings(data: Any) -> Any:
+    try:
+        from together.types import Embedding  # type: ignore[import-not-found]
+
+        return _construct_stainless("together", Embedding, data)
+    except Exception:
+        return _revive_fallback("together Embedding", data)
+
+
+def patch_together() -> Callable[[], None]:
+    """Intercept the Together AI SDK (together>=1). Returns an unpatch().
+
+    Patches `CompletionsResource`/`AsyncCompletionsResource` `.create` (incl.
+    `stream=True` and `with_raw_response`) and `EmbeddingsResource`/
+    `AsyncEmbeddingsResource` `.create` -- a Stainless clone like Groq, but
+    with its own codegen's "Resource"-suffixed class names and its own
+    embeddings response type (`Embedding`, not `CreateEmbeddingResponse`).
+    """
+    try:
+        import together  # type: ignore[import-not-found]
+    except ImportError as e:
+        raise ImportError("patch_together() requires the `together` package") from e
+
+    undos: list[Callable[[], None]] = []
+    completions_mod = together.resources.chat.completions
+    chat_create = _Surface(
+        event_name="together.chat.completions.create",
+        revive=lambda d, kw: _revive_together(d),
+        revive_chunk=_revive_together_chunk,
+        dump_raw=_dump,
+    )
+    _install_surface(
+        undos, getattr(completions_mod, "CompletionsResource", None), "create",
+        chat_create, is_async=False, gap="together chat.completions.create",
+    )
+    _install_surface(
+        undos, getattr(completions_mod, "AsyncCompletionsResource", None), "create",
+        chat_create, is_async=True, gap="together chat.completions.create",
+    )
+
+    try:
+        import importlib
+
+        emb_mod = importlib.import_module("together.resources.embeddings")
+        embeddings_create = _Surface(
+            event_name="together.embeddings.create",
+            revive=lambda d, kw: _revive_together_embeddings(d),
+            supports_stream=False,
+            dump_raw=_dump,
+        )
+        _install_surface(
+            undos, getattr(emb_mod, "EmbeddingsResource", None), "create",
+            embeddings_create, is_async=False, gap="together embeddings.create",
+        )
+        _install_surface(
+            undos, getattr(emb_mod, "AsyncEmbeddingsResource", None), "create",
+            embeddings_create, is_async=True, gap="together embeddings.create",
+        )
+    except ImportError:
+        pass  # embeddings module absent: an old SDK, not a moved layout
+
+    _check_revival_canary("together", "together._models")
+
+    def unpatch() -> None:
+        for undo in reversed(undos):
+            undo()
+
+    return unpatch
+
+
+def _revive_fireworks(data: Any) -> Any:
+    try:
+        # NOT fireworks.types.CompletionCreateResponse -- that identically-named
+        # top-level class is the *legacy /v1/completions* type (Choice.text,
+        # no `message`); confirmed by reproduction that a real chat.completions
+        # .create() cast_to's the *submodule* one, whose Choice has `message`.
+        from fireworks.types.chat import CompletionCreateResponse  # type: ignore[import-not-found]
+
+        return _construct_stainless("fireworks", CompletionCreateResponse, data)
+    except Exception:
+        return _revive_fallback("fireworks CompletionCreateResponse", data)
+
+
+def _revive_fireworks_chunk(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    try:
+        from fireworks.types.chat import ChatCompletionChunk  # type: ignore[import-not-found]
+
+        return _construct_stainless("fireworks", ChatCompletionChunk, data)
+    except Exception:
+        return _revive_fallback("fireworks ChatCompletionChunk", data)
+
+
+def patch_fireworks() -> Callable[[], None]:
+    """Intercept the Fireworks AI SDK (fireworks-ai>=1.2). Returns an unpatch().
+
+    Patches `CompletionsResource`/`AsyncCompletionsResource` `.create` (incl.
+    `stream=True` and `with_raw_response`) -- a Stainless clone like Groq/
+    Together, but with a sharp naming trap: `fireworks.types` exports a
+    top-level `CompletionCreateResponse` for the legacy `/v1/completions`
+    endpoint (`Choice.text`), while the real chat type of the same short
+    name lives under `fireworks.types.chat` (`Choice.message`) -- confirmed
+    by reproducing a real call and inspecting `cast_to`, not assumed from
+    the top-level export. Ships no embeddings resource at all (chat-only
+    coverage; there is nothing to try/except around).
+    """
+    try:
+        import fireworks  # type: ignore[import-not-found]
+    except ImportError as e:
+        raise ImportError("patch_fireworks() requires the `fireworks-ai` package") from e
+
+    undos: list[Callable[[], None]] = []
+    completions_mod = fireworks.resources.chat.completions
+    chat_create = _Surface(
+        event_name="fireworks.chat.completions.create",
+        revive=lambda d, kw: _revive_fireworks(d),
+        revive_chunk=_revive_fireworks_chunk,
+        dump_raw=_dump,
+    )
+    _install_surface(
+        undos, getattr(completions_mod, "CompletionsResource", None), "create",
+        chat_create, is_async=False, gap="fireworks chat.completions.create",
+    )
+    _install_surface(
+        undos, getattr(completions_mod, "AsyncCompletionsResource", None), "create",
+        chat_create, is_async=True, gap="fireworks chat.completions.create",
+    )
+
+    _check_revival_canary("fireworks", "fireworks._models")
 
     def unpatch() -> None:
         for undo in reversed(undos):
@@ -2237,6 +3066,12 @@ _PATCHERS: dict[str, Callable[[], Callable[[], None]]] = {
     "openai": patch_openai,
     "litellm": patch_litellm,
     "anthropic": patch_anthropic,
+    "mistral": patch_mistral,
+    "cohere": patch_cohere,
+    "gemini": patch_gemini,
+    "groq": patch_groq,
+    "together": patch_together,
+    "fireworks": patch_fireworks,
     "mcp": patch_mcp,
 }
 

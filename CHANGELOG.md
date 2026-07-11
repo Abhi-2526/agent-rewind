@@ -1,6 +1,243 @@
 # Changelog
 
-## 0.6.0 (unreleased)
+## 0.7.0 (2026-07-11)
+
+- Feature: **real multi-step agent e2e coverage for every native provider
+  that has one** -- Groq, Fireworks, Mistral, Cohere, Gemini. Previously
+  each was only proven at the direct-SDK-call level (real SDK over
+  `httpx.MockTransport`, no framework); the committed `tests/e2e/` battery
+  (real LangGraph/pydantic-ai agents, tool-calling, record->replay,
+  poison-on-replay) covered OpenAI/Anthropic/litellm/MCP only. Grew it from
+  13 to 18 scenarios: `scen_groq`/`scen_fireworks` use real LangGraph +
+  `langchain_groq.ChatGroq`/`langchain_fireworks.ChatFireworks` (both
+  confirmed, by reading their source, to construct the real `groq`/
+  `fireworks` SDK clients); `scen_mistral`/`scen_cohere`/`scen_gemini` use
+  pydantic-ai instead of a LangChain integration, because
+  `langchain_mistralai.ChatMistralAI` does NOT use the `mistralai` package
+  at all -- it hand-rolls its own `httpx` calls -- so it could never
+  exercise `patch_mistral()`; pydantic-ai's `MistralProvider`/
+  `CohereProvider`/`GoogleProvider` do construct the real `mistralai.
+  Mistral`/`cohere.AsyncClientV2`/`google.genai.Client` clients. Together AI
+  is deliberately NOT added: `langchain_together.ChatTogether` builds a
+  plain `openai.OpenAI(base_url=...)` (see the entry below) and is already
+  exercised by the existing OpenAI e2e scenarios.
+  `mockllm.ScriptedServer` (the shared harness) gained `/v2/chat` (Cohere)
+  and `*:generateContent` (Gemini) queues + body builders; Groq, Fireworks,
+  and Mistral all reuse the EXISTING `/chat/completions` queue and
+  `chat_message`/`chat_tool_call` builders unchanged -- confirmed by
+  probing each real SDK's request path and response envelope shape, not
+  assumed, that all three are openai-shaped enough to share it.
+  Found via actually running the Gemini scenario (not by inspection): the
+  google-genai model backend on pydantic-ai fabricates its own
+  `pyd_ai_<32-hex>` correlation id per tool call client-side (Gemini's own
+  function_call/function_response protocol has no id field of its own to
+  echo back) and re-embeds it in the next turn's history -- a fresh,
+  volatile value every run, diverging strict replay exactly like the
+  timestamp in the existing `scen_volatile` scenario, and fixed the same
+  way with `normalize=`. Cohere/Mistral don't need this: their tool-call ids
+  come from the (scripted) server response and just get echoed back.
+- Fix: **`agent-rewind[groq,e2e]` was uninstallable** -- found while wiring
+  up the new e2e scenarios: `langchain-groq` (even at its latest, 1.1.3)
+  requires `groq<1.0.0,>=0.30.0`, which has no overlap with the `groq>=1.0`
+  floor set earlier this round, so pip's resolver failed
+  (`ResolutionImpossible`) whenever both extras were requested together.
+  Lowered the floor to `groq>=0.37` after running the full test suite
+  against groq==0.37.1 (the top of langchain-groq's compatible range) and
+  confirming it passes clean -- the same architecture (`Groq` client,
+  `Completions` naming, `construct_type`, `"raw"` header) already exists
+  there, so nothing is lost by lowering it.
+- Feature: **three more native providers -- Groq, Together AI, and
+  Fireworks** -- each a thin instantiation of the same `_Surface` machinery
+  used for Mistral/Cohere/Gemini, since all three are Stainless-generated
+  clones of openai's own SDK architecture. `patch_groq()` covers
+  `chat.completions.create` (incl. `stream=True`/`with_raw_response`) and
+  `embeddings.create`. `patch_together()` covers the same shape, adjusted
+  for Together's own codegen: resource classes are suffixed `Resource`
+  (`CompletionsResource`, not `Completions`) and its embedding response type
+  is `Embedding`, not `CreateEmbeddingResponse`. `patch_fireworks()` covers
+  chat only -- Fireworks ships no embeddings resource module at all -- and
+  has its own naming trap, confirmed by reproducing a live call and
+  inspecting `cast_to`: the top-level
+  `fireworks.types.CompletionCreateResponse` is the *legacy*
+  `/v1/completions` type (`Choice.text`, no `message`); the real chat
+  completion type of the same short name lives under `fireworks.types.chat`.
+  A new `_construct_stainless(module_name, ...)` helper generalizes the
+  existing openai-specific lenient-construct-type revival to any Stainless
+  module by name. All three construct clients *after* patching in tests
+  (Groq/Together's `with_raw_response` wrappers capture the target method at
+  client-construction time, same rule as Cohere). New extras: `[groq]`,
+  `[together]`, `[fireworks]`; all three joined `auto_patch()` and the
+  weekly sdk-canary run. All three floors verified by installing the
+  candidate version and running the real test suite against it, not
+  guessed: `groq>=0.37` -- lowered from an initial, less-carefully-chosen
+  `>=1.0` after wiring up the e2e battery revealed `langchain-groq` (even at
+  its latest, 1.1.3) caps its own `groq` dependency at `<1.0.0`, which made
+  `agent-rewind[groq,e2e]` uninstallable; ran the full test suite against
+  groq==0.37.1 (the top of langchain-groq's range) and confirmed clean --
+  the `Groq` client, `Completions` naming, `construct_type`, and the
+  `"raw"` header convention all already exist there. `together>=2.0`
+  (corrected from an initial, unverified `>=1.0`) -- 1.5.35 (the last 1.x,
+  which prints its own "SDK 2.0 is now available" migration banner) is the
+  pre-rewrite architecture (`ChatCompletions`, no `together._models` module
+  at all) and fails loudly via `PatchGapWarning`, not silently; 2.0.0 is the
+  `CompletionsResource`/`construct_type` rewrite this integration targets
+  and passes clean. `fireworks-ai>=1.2.0` -- versions before 1.0 (up to
+  0.19.20) are an entirely different build/control-plane SDK with no
+  `Fireworks` inference client at all, confirmed by installing 0.19.20 and
+  inspecting it directly; 1.2.0 is both the floor and the latest release of
+  the new architecture.
+- Fix: **raw-response detection missed a whole newer-codegen convention**
+  -- found while adding Groq's `with_raw_response` test: Groq's Stainless
+  codegen stamps the `X-Stainless-Raw-Response` header value `"raw"`, not
+  `"true"` the way openai's own SDK (and the original `_is_raw_request()`
+  check) expects. Confirmed the same for Together and Fireworks -- all
+  three use `"raw"` consistently. Fixed once in the shared helper
+  (`_RAW_RESPONSE_VALUES = frozenset({"true", "raw"})`), covering all
+  current and future Stainless SDKs using either convention, rather than
+  patching each provider separately.
+- Docs: **xAI recording designed, not built** (`docs/xai-design.md`) --
+  `xai-sdk` is gRPC/protobuf and stateful, a real mechanism gap rather than
+  a new `_Surface` instantiation. Confirmed by reading the installed SDK:
+  the wire-level choke point (`chat_pb2_grpc.ChatStub`'s RPC methods) is
+  bound per-instance with no shared seam, but one layer up,
+  `xai_sdk.sync.chat.Chat.sample`/`.stream` (and the `xai_sdk.aio`
+  equivalents) ARE ordinary class-level methods and are the right patch
+  point -- except they take no arguments at all; the request is
+  `self._proto`, mutated across prior `chat.append()` calls, so
+  fingerprinting needs a new `request_from_self`-style hook rather than the
+  existing args/kwargs-based one. Responses wrap raw protobuf messages, not
+  pydantic/dataclasses, needing a new branch in
+  `to_jsonable`/`from_jsonable`. README's "trap" callout updated: Groq,
+  Together AI, and Fireworks moved out of the trap bucket (natively covered
+  above); xAI is the one still in it.
+- Docs: **corrected an overclaim about `patch_together()` and LangChain** --
+  installed `langchain-groq`/`langchain-together`/`langchain-fireworks` and
+  read what client each actually constructs, rather than assuming all three
+  dedicated-package integrations are the same shape. `langchain_groq.
+  ChatGroq` and `langchain_fireworks.ChatFireworks` do construct the real
+  `groq`/`fireworks` SDK clients (confirmed: `patch_groq()`/
+  `patch_fireworks()` apply). `langchain_together.ChatTogether` does NOT --
+  it builds a plain `openai.OpenAI(base_url=<together's endpoint>)` and
+  never imports the `together` package at all, so LangChain-on-Together was
+  already covered by `patch_openai()` before this round shipped, and
+  `patch_together()` only matters for code calling the `together` SDK
+  directly. README's trap callout corrected accordingly.
+- Fix: **CI never installed a single provider SDK** -- `pip install -e
+  ".[dev]"` pulls in neither `httpx` nor any of openai/anthropic/litellm/
+  mcp/mistralai/cohere/google-genai, so the "required" `test` status checks
+  that gate every merge were passing by silently SKIPPING all 56 real-SDK
+  and e2e-framework tests (confirmed by reproducing CI's exact install in a
+  clean venv). Added a new `provider-integration` CI job (pinned to one
+  Python version, installing every provider extra plus a new `e2e` extra for
+  the framework battery) and made it a required branch-protection check
+  alongside `lint`/`test`; dry-run proved 406 passed / 0 skipped before it
+  was wired in. `sdk-canary` now also upgrades the e2e battery's frameworks
+  (langgraph, langchain-openai, openai-agents, pydantic-ai), not just the
+  provider SDKs, so it actually exercises all 13 e2e scenarios against
+  latest releases. New `pyproject.toml` extras: `litellm` (previously
+  undeclared despite `patch_litellm()` being core) and `e2e`.
+- Feature: **tool-calling and structured output verified for Mistral, Cohere,
+  and Gemini** -- these flow through the same `chat`/`generate_content`
+  surfaces already patched (no dedicated code, by design), but that had never
+  been exercised, only assumed. Added a MockTransport test per provider
+  proving `tools=`/`response_format=`/`response_schema=` round-trip through
+  record/replay with typed `tool_calls`/`function_call` intact.
+- Docs: corrected the "already works via `patch_openai()` + `base_url`"
+  claim -- it was true only conditionally and the original list didn't say
+  so clearly enough. `AzureOpenAI` is now verified end-to-end (a real
+  MockTransport round-trip over its distinct `azure_endpoint`/`api_version`
+  wire path, pinned by a new regression test); DeepSeek/OpenRouter/Ollama's
+  `/v1`/vLLM are the safe cases (no competing first-party SDK). **xAI** is
+  flagged as a trap: it ships its own dedicated `xai-sdk` package with a
+  wholly separate client hierarchy that `patch_openai()` never touches,
+  confirmed by inspection to be gRPC/protobuf-based rather than httpx
+  (`xai_sdk.Client` isn't an `OpenAI` subclass) -- designed but deferred,
+  see `docs/xai-design.md`. Groq, Together AI, and Fireworks are the same
+  shape (their own dedicated package, `patch_openai()` doesn't reach them)
+  but now have native `_Surface` coverage of their own, above.
+  Also documented that `patch_cohere()`'s README/CHANGELOG description had
+  drifted: it never mentioned the legacy v1 `Client`/`AsyncClient`
+  `embed`/`rerank` coverage added earlier this round.
+- Fix: `patch_litellm()` now canary-checks `litellm.EmbeddingResponse` at
+  patch time (`_check_type_canary`), matching every other provider -- the
+  embedding surfaces added below had a `gap=` guard but no canary, so a
+  future SDK rename would have degraded silently until first replay instead
+  of warning at patch time.
+- Feature: **Cohere's legacy v1 `Client`/`AsyncClient` `embed` and `rerank`
+  are now recorded too** -- genuinely separate methods from `ClientV2`'s
+  (confirmed: neither inherited nor shared), and still the integration path
+  for older agent code (e.g. LangChain's `CohereEmbeddings` historically
+  wraps v1's `Client.embed`). v1's embed response shape depends on whether
+  `embedding_types` was passed (unlike v2, where it's required and the shape
+  is fixed): revival discriminates between `EmbeddingsFloatsEmbedResponse`
+  and `EmbeddingsByTypeEmbedResponse` via the SDK's own `response_type`
+  field, through `construct_type`'s Union handling -- no request-shape
+  inspection needed. v1 `chat`/`chat_stream` remain uncovered (deprecated
+  endpoint, out of scope for this embeddings-focused pass).
+- Fix: **real cross-version testing for the three new native providers.**
+  Previously mistralai/cohere/google-genai existed in only ONE installed
+  environment, so "both installed SDK sets" wasn't actually proven the way
+  it is for openai/litellm. Installed genuinely older versions and ran the
+  full provider test suites against them, which surfaced real drift:
+  cohere's `ClientV2` doesn't exist before ~5.7, and cohere 5.9-5.13 has a
+  self-inconsistent `model_dump()`/`construct_type()` round-trip for the
+  embed response's nested `embeddings` field (an upstream SDK bug); mistralai
+  1.5 (pre-2.0 flat layout) round-trips cleanly, proving the layout-fallback
+  resolver for real rather than by inspection; google-genai's mock-transport
+  injection (`HttpOptions(httpx_client=...)`) doesn't exist before ~1.50. The
+  `mistralai`/`cohere`/`gemini` extras' version floors in `pyproject.toml` now
+  reflect what was actually verified, not a guess.
+- Feature: **embeddings are recorded** — previously the retrieval half of a
+  RAG agent silently embedded LIVE during replay. `patch_openai()` covers
+  `embeddings.create` (sync + async + `with_raw_response`; class-level, so
+  Azure OpenAI and every OpenAI-compatible embeddings endpoint come free;
+  the SDK's internal base64 encoding never leaks into replay identity — the
+  trace holds the parsed float vectors), and `patch_litellm()` covers
+  `litellm.embedding`/`aembedding`. Embedding usage (input-only) is counted
+  by accounting, and the common OpenAI embedding models are priced
+  (input-only) in the built-in table; unknown embed models stay loudly
+  unpriced. Errors replay catchable as the original provider class, same as
+  every other non-streaming surface, and provider-specific kwargs (e.g.
+  `dimensions=`) flow into replay identity like any other -- no special
+  casing needed. Batch/job-based embedding APIs (OpenAI's Batch API,
+  Cohere's `embed_jobs`) are a different, upload-then-poll architecture and
+  are out of scope for the `_Surface` mechanism (documented in the README).
+- Feature: **three new native providers**, each a set of `_Surface`
+  descriptors + a lenient revive helper + patch-time canaries:
+  `patch_mistral()` (mistralai ≥1: `chat.complete`/`chat.stream` +
+  `embeddings.create`, sync + the Speakeasy `*_async` twins; both the 2.x
+  `mistralai.client.*` and 1.x flat layouts resolve),
+  `patch_cohere()` (cohere ≥5 v2 API: `chat`, `chat_stream`, `embed`,
+  `rerank`; revival via the SDK's own lenient Fern `construct_type`; the
+  SDK re-binds chat methods as instance attributes at construction, so
+  rewind also patches the V2 `__init__`s — construct clients AFTER
+  patching), and `patch_gemini()` (google-genai, the unified SDK:
+  `generate_content`, `generate_content_stream`, `embed_content`, sync +
+  `client.aio`; google-genai's `usage_metadata` token schema is now counted
+  by accounting, and the gemini-2.x families are priced). All three are in
+  `auto_patch()`, have optional extras (`[mistral]`, `[cohere]`,
+  `[gemini]`), and joined the weekly sdk-canary run.
+- Feature: `_Surface.stream_method` — inherently-streaming SDK methods
+  (mistral `chat.stream`, cohere `chat_stream`, gemini
+  `generate_content_stream`) take the stream branch without a `stream=True`
+  kwarg, and a dedicated async-generator wrapper preserves cohere's
+  `async for e in client.chat_stream(...)` no-await calling convention.
+- Docs: which OpenAI-compatible endpoints already work through
+  `patch_openai()` + `base_url` with no extra code -- verified end-to-end for
+  `AzureOpenAI` (a real MockTransport round-trip against its distinct
+  azure_endpoint/api_version request path; `AzureOpenAI` turns out to
+  inherit `.chat`/`.embeddings` from `OpenAI` unmodified, only overriding
+  `__init__`). DeepSeek, OpenRouter, Ollama's `/v1`, and vLLM apply by the
+  same class-level mechanism. Explicitly flagged as NOT covered by this: the
+  coverage only applies if the agent code specifically constructs an
+  `openai.OpenAI`/`AsyncOpenAI` client -- Groq, Together AI, and Fireworks
+  each also ship a dedicated first-party Python package with its own client
+  classes that `patch_openai()` never touches (given native `_Surface`
+  coverage of their own later this round); xAI's is the one left uncovered.
+  AWS Bedrock recording is
+  designed but deferred (`docs/bedrock-design.md`): boto3 builds client
+  methods per instance, so it needs a `botocore` `_make_api_call` hook, not
+  a `_Surface`.
 
 Scale: the trace-size ceiling was payload bytes (multimodal content re-sent
 every turn), not step count. Three additions, all optional and

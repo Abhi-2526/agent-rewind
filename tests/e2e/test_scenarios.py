@@ -7,9 +7,14 @@ replays it offline, and asserts the outcome, exiting non-zero and omitting
 "RESULT: PASS" on any regression. This runner parametrizes over them and
 skips each one whose frameworks aren't installed -- so the file is a no-op on
 a minimal install, a partial battery wherever some SDKs exist, and the full
-13-scenario suite under a frameworks venv (openai-agents, langgraph,
-pydantic-ai, litellm, mcp). The weekly sdk-canary workflow runs whatever the
-latest SDKs support.
+18-scenario suite under a frameworks venv (openai-agents, langgraph,
+pydantic-ai, litellm, mcp, langchain-groq, langchain-fireworks -- Mistral/
+Cohere/Gemini are driven via pydantic-ai rather than LangChain: their
+LangChain integrations either bypass the native SDK entirely
+(langchain-mistralai) or weren't worth a second harness alongside
+pydantic-ai's, which already constructs the real mistralai/cohere/
+google-genai clients directly). The weekly sdk-canary workflow runs whatever
+the latest SDKs support.
 """
 
 from __future__ import annotations
@@ -28,13 +33,18 @@ SCENARIOS = {
     "scen_agents_sdk": ("openai", "agents"),
     "scen_agents_streaming": ("openai", "agents"),
     "scen_claude": ("anthropic", "pydantic_ai"),
+    "scen_cohere": ("cohere", "pydantic_ai"),
     "scen_complex": ("openai", "agents"),
     "scen_error_recovery": ("openai",),
     "scen_errors": ("anthropic", "langchain_openai", "pydantic_ai"),
+    "scen_fireworks": ("fireworks", "langchain_fireworks", "langgraph"),
+    "scen_gemini": ("google.genai", "pydantic_ai"),
+    "scen_groq": ("groq", "langchain_groq", "langgraph"),
     "scen_langgraph": ("langgraph", "langchain_openai"),
     "scen_langgraph_structured": ("langchain_openai",),
     "scen_litellm": ("litellm", "openai"),
     "scen_mcp": ("mcp",),
+    "scen_mistral": ("mistralai", "pydantic_ai"),
     "scen_pydantic_ai": ("openai", "pydantic_ai"),
     "scen_threadpool": ("openai",),
     "scen_volatile": ("openai",),

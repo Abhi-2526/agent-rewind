@@ -1456,3 +1456,54 @@ def test_intact_sdk_patches_without_gap_warnings():
         for name in set(sys.modules) - modules_before:
             if name.split(".")[0] in ("openai", "anthropic"):
                 sys.modules.pop(name, None)
+
+
+def test_patch_litellm_invokes_embedding_canary():
+    """patch_litellm() must itself call a canary for litellm.EmbeddingResponse
+    -- every OTHER provider ends its patcher with such a call (openai,
+    anthropic, cohere, mistral, gemini); litellm's embedding surfaces were
+    added without one. Proven by SPYING on the call, not just exercising the
+    canary helper in isolation (which already worked before this fix and
+    would pass regardless of whether patch_litellm wires it up)."""
+    pytest.importorskip("litellm")
+    import rewind.integrations as integrations
+
+    calls = []
+    original = integrations._check_type_canary
+
+    def spy(provider, module, type_name):
+        calls.append((provider, module, type_name))
+        return original(provider, module, type_name)
+
+    integrations._check_type_canary = spy
+    try:
+        unpatch = rewind.patch_litellm()
+        unpatch()
+    finally:
+        integrations._check_type_canary = original
+
+    assert ("litellm", "litellm", "EmbeddingResponse") in calls, (
+        "patch_litellm() did not canary-check litellm.EmbeddingResponse"
+    )
+
+
+def test_litellm_embedding_canary_warns_when_type_missing():
+    """Direct unit check that the canary call patch_litellm() makes actually
+    warns when the type is gone (mirrors test_revival_canary_warns_when_
+    construct_type_missing for the other provider families)."""
+    from rewind.integrations import _PATCH_GAP_WARNED, _check_type_canary
+
+    _PATCH_GAP_WARNED.discard("litellm:type:no.such.module.EmbeddingResponse")
+    with pytest.warns(rewind.PatchGapWarning, match="EmbeddingResponse"):
+        _check_type_canary("litellm", "no.such.module", "EmbeddingResponse")
+
+
+def test_litellm_embedding_canary_silent_on_intact_sdk():
+    """The real installed litellm DOES have EmbeddingResponse -- patch_litellm()
+    must stay silent (the canary exists for MOVED layouts, not supported
+    ones)."""
+    pytest.importorskip("litellm")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", rewind.PatchGapWarning)
+        unpatch = rewind.patch_litellm()
+    unpatch()

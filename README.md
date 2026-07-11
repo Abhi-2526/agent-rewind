@@ -53,13 +53,16 @@ print(session.new_events)  # what happened after the intervention
 ### Zero code changes: auto-patching
 
 Don't want decorators? Patch the SDK itself — works with any framework
-built on `openai`, `anthropic`, `litellm`, or `mcp` (smolagents, LangChain,
-LangGraph, the OpenAI Agents SDK, etc.):
+built on `openai`, `anthropic`, `litellm`, `mistralai`, `cohere`,
+`google-genai`, or `mcp` (smolagents, LangChain, LangGraph, the OpenAI
+Agents SDK, pydantic-ai, etc.):
 
 ```python
 import rewind
 rewind.patch_openai()           # or patch_anthropic(), patch_litellm(),
-                                # patch_mcp(), or auto_patch() for all installed
+                                # patch_mistral(), patch_cohere(),
+                                # patch_gemini(), patch_mcp(),
+                                # or auto_patch() for all installed
 
 with rewind.record("run.rewind"):
     agent.run("task")           # unmodified framework agent
@@ -81,10 +84,97 @@ default.
 and the `messages.stream(...)` helper (sync + async, with
 `get_final_message()`), plus the **beta Messages namespace**
 (`beta.messages.create`, sync + async, streaming + `with_raw_response`) that
-pydantic-ai and other frameworks use by default. `patch_mcp()` records Model Context Protocol
+pydantic-ai and other frameworks use by default.
+
+**Embeddings are recorded too** — `patch_openai()` covers
+`embeddings.create` (sync + async + `with_raw_response`; the retrieval half
+of a RAG agent previously embedded LIVE during replay), and `patch_litellm()`
+covers `litellm.embedding`/`aembedding`. Native providers:
+`patch_mistral()` (chat `complete`/`stream`, `embeddings.create`, sync +
+`_async`), `patch_cohere()` (v2 `chat`, `chat_stream`, `embed`, `rerank` on
+`ClientV2`/`AsyncClientV2`, sync + async — construct Cohere clients *after*
+patching; the SDK re-binds chat methods per instance at construction — plus
+the legacy v1 `Client`/`AsyncClient` `embed`/`rerank`, still the integration
+path for older agent code; v1 `chat` is deliberately not covered, a
+deprecated endpoint), and `patch_gemini()`
+(google-genai `generate_content`, `generate_content_stream`, `embed_content`,
+sync + `client.aio`; the legacy `google-generativeai` package is not
+covered).
+
+**Groq, Together AI, and Fireworks are natively covered too** — each ships
+its own dedicated SDK (`groq`, `together`, `fireworks-ai`) built by the same
+Stainless codegen openai's own SDK uses, so each patcher is a thin
+instantiation of the same `_Surface` machinery: `patch_groq()` (`chat.
+completions.create` incl. `stream=True`/`with_raw_response`, plus
+`embeddings.create`) and `patch_together()` (same shape; Together's codegen
+suffixes resource classes with `Resource` and names its embedding type
+`Embedding`, not `CreateEmbeddingResponse` — construct clients *after*
+patching for both, same instance-rebinding rule as Cohere above).
+`patch_fireworks()` covers chat only — Fireworks ships no embeddings
+resource at all — and has its own naming trap: `fireworks.types.
+CompletionCreateResponse` (top-level) is the *legacy* `/v1/completions`
+type; the real chat completion type of the same short name lives under
+`fireworks.types.chat`. All three needed one shared fix along the way: Groq/
+Together/Fireworks's newer Stainless codegen stamps the raw-response header
+value `"raw"`, where openai's own SDK stamps `"true"` — the shared
+`with_raw_response` detection all four patchers use now accepts both.
+
+`patch_mcp()` records Model Context Protocol
 `ClientSession.call_tool`/`list_tools`/`read_resource`. Provider SDKs are
 optional installs: `pip install agent-rewind[openai]` (or `[anthropic]`,
+`[mistral]`, `[cohere]`, `[gemini]`, `[groq]`, `[together]`, `[fireworks]`,
 `[mcp]`).
+
+> **Already covered via `patch_openai()` + `base_url` — but only when your
+> code constructs an `openai.OpenAI`/`AsyncOpenAI`/`AzureOpenAI` client.**
+> The patch is class-level (it replaces `Completions.create` etc. on the
+> class, not per instance), so it doesn't care what `base_url` points at or
+> whether the class is subclassed — **verified end-to-end** for
+> `AzureOpenAI` specifically (constructed with `azure_endpoint`/
+> `api_version`, a genuinely different request path from public OpenAI):
+> real MockTransport round-trip, offline replay, zero code changes. The same
+> mechanism covers any provider reached by pointing the *openai* SDK's
+> `base_url` at it: **DeepSeek, OpenRouter, Ollama's `/v1`, vLLM** are safe
+> bets here — that's their primary documented Python access pattern, with no
+> competing first-party SDK pulling integrations away from it.
+>
+> **The trap**: Groq, Together AI, Fireworks, and **xAI** each *also* ship
+> their own dedicated Python package (`groq`, `together`, `fireworks-ai`,
+> `xai-sdk`) with its own client classes — a completely separate hierarchy
+> `patch_openai()` never touches. Agent code that constructs one of these
+> directly needs the matching native patcher: `patch_groq()`/
+> `patch_together()`/`patch_fireworks()` above (`pip install
+> agent-rewind[groq]`, etc., not relying on the `base_url` path). **Check
+> which client your LangChain setup actually builds before assuming** —
+> confirmed by reading each integration's source: `langchain_groq.ChatGroq`
+> and `langchain_fireworks.ChatFireworks` construct the real `groq`/
+> `fireworks` SDK clients (`patch_groq()`/`patch_fireworks()` apply), but
+> `langchain_together.ChatTogether` constructs a plain
+> `openai.OpenAI(base_url=<together's endpoint>)` — it never touches the
+> `together` package at all, so it's already covered by `patch_openai()`
+> and `patch_together()` is irrelevant to it (only matters if you call the
+> `together` SDK directly). **xAI is the one still in the trap**: `xai_sdk.Client` has its own
+> class tree rooted at `xai_sdk.client.BaseClient` (confirmed by inspection —
+> not a subclass of `OpenAI`), and it's gRPC/protobuf-based end to end, not
+> httpx — `chat.create()` doesn't even perform an RPC itself (it returns a
+> stateful builder; the network call happens later in `.sample()`/
+> `.stream()`), and responses are raw protobuf messages, not pydantic models.
+> That's a genuinely different mechanism from every other provider here, not
+> just a new instantiation of the existing one — designed in
+> `docs/xai-design.md`, not yet built.
+
+> **Not covered: batch/job-based embedding APIs** (OpenAI's Batch API,
+> Cohere's `embed_jobs`) — upload-a-file-then-poll-for-results workflows,
+> architecturally distinct from the single request/response calls the
+> `_Surface` mechanism targets. Wrap the polling loop's result-fetch step
+> with `@rewind.tool` if you need one recorded.
+>
+> Note the **`[embeddings]` extra is unrelated to provider embedding
+> recording** above — it installs `sentence-transformers` for
+> `use_embedding_similarity()`, the semantic *fuzzy-matching* backend (see
+> [Replay matching strategies](#replay-matching-strategies)). Recording
+> `embeddings.create()` calls needs no extra at all; it's covered by
+> `patch_openai()`/`patch_litellm()` like any other surface.
 
 Patching is idempotent, reversible (`unpatch = patch_litellm()`), and a
 no-op passthrough when no session is active. Overlapping consumers are
@@ -405,12 +495,15 @@ Everything `rewind` exports, one line each.
 | API | what it does |
 |---|---|
 | `@rewind.llm` / `@rewind.tool` / `@rewind.memory` | wrap any sync or async callable; optional `name=` overrides the recorded call name |
-| `patch_openai()` | class-level patch of `Completions`/`AsyncCompletions` `.create`, `.parse`, `.stream(...)`, and `with_raw_response`, plus the **Responses API** (`Responses`/`AsyncResponses` `.create`, `.parse`, `.stream(...)`, `with_raw_response`) the OpenAI Agents SDK uses by default (sync + async + streaming); returns an `unpatch()` |
+| `patch_openai()` | class-level patch of `Completions`/`AsyncCompletions` `.create`, `.parse`, `.stream(...)`, and `with_raw_response`, plus the **Responses API** (`Responses`/`AsyncResponses` `.create`, `.parse`, `.stream(...)`, `with_raw_response`) the OpenAI Agents SDK uses by default, plus **`embeddings.create`** (sync + async + streaming + raw); returns an `unpatch()` |
 | `patch_anthropic()` | patches `Messages`/`AsyncMessages` `.create` (incl. `stream=True`) and the `messages.stream(...)` helper (sync + async); returns an `unpatch()` |
-| `patch_litellm()` | patches `litellm.completion`/`litellm.acompletion` (sync + async + streaming); returns an `unpatch()` |
+| `patch_litellm()` | patches `litellm.completion`/`acompletion` and `litellm.embedding`/`aembedding` (sync + async + streaming); returns an `unpatch()` |
+| `patch_mistral()` | patches mistralai `chat.complete`/`chat.stream` and `embeddings.create` (sync + the SDK's `*_async` twins); returns an `unpatch()` |
+| `patch_cohere()` | patches cohere v2 `chat`, `chat_stream`, `embed`, `rerank` on `ClientV2`/`AsyncClientV2` (construct clients AFTER patching) plus legacy v1 `Client`/`AsyncClient` `embed`/`rerank` (v1 `chat` not covered); returns an `unpatch()` |
+| `patch_gemini()` | patches google-genai `models.generate_content`, `generate_content_stream`, `embed_content` (sync + `client.aio`); returns an `unpatch()` |
 | `patch_mcp()` | patches `mcp.ClientSession` `.call_tool` (a `tool` event), `.list_tools` (`tool`), `.read_resource` (`memory`); returns an `unpatch()` |
 | `patch_thread_pool()` | copy the submitting thread's context into stdlib `ThreadPoolExecutor` workers so calls in `submit`/`map` are recorded (replay with `match="parallel"`); returns an `unpatch()`. asyncio & context-copying frameworks (LangChain) don't need it |
-| `auto_patch(*providers)` | patch every installed provider SDK, or just the named ones (`"openai"`, `"anthropic"`, `"litellm"`, `"mcp"`); returns one `unpatch()` for everything |
+| `auto_patch(*providers)` | patch every installed provider SDK, or just the named ones (`"openai"`, `"anthropic"`, `"litellm"`, `"mistral"`, `"cohere"`, `"gemini"`, `"mcp"`); returns one `unpatch()` for everything |
 | `rewind.integrations.patched(*providers)` | context-managed `auto_patch`: patch on entry, restore on exit |
 
 All patchers are idempotent, reversible, reference-counted (the original is
@@ -536,9 +629,17 @@ the way the SDK parses wire responses). Those internals are not stable public
 API, so rewind is explicit about what happens when they move:
 
 - **Tested against**: openai 1.40 → 2.45, anthropic 0.18 → 0.116,
-  litellm 1.91, mcp 1.28 (the suite runs the real SDKs over in-process mock
-  transports; a scheduled `sdk-canary` CI job re-runs it against the *latest*
-  SDK releases to catch upstream movement early).
+  litellm 1.91, mistralai 1.5 → 2.6 (both the 1.x flat and 2.x namespaced
+  layouts are exercised), cohere 6.1 → 7.0, google-genai 1.50 → 2.11, mcp
+  1.28 (the full provider test suite runs against BOTH ends of each range,
+  not just the newest — the version floors in `pyproject.toml`'s extras are
+  the ones actually verified this way, not guessed; older releases either
+  lack the targeted API — e.g. cohere's v2 client before ~5.9, or
+  google-genai's mock-transport injection before ~1.50 — or, for cohere
+  5.9–5.13 specifically, have a self-inconsistent `model_dump()`/
+  `construct_type()` round-trip for one field, an upstream SDK bug rather
+  than a rewind gap). A scheduled `sdk-canary` CI job re-runs the suite
+  against the *latest* SDK releases to catch upstream movement early.
 - **If a layout moves**, nothing fails silently: `patch_*()` emits a
   `PatchGapWarning` at patch time naming each surface it could not hook (and
   a revival canary warns if `construct_type` is gone); any call through an
@@ -616,9 +717,16 @@ Honest edges for a v0.5 alpha — none silent:
 
 ## Status
 
-v0.6 — everything below, plus big-trace support: blob externalization
+v0.7 — everything below, plus big-trace support: blob externalization
 (`externalize=`, format v2), lazy trace loading (`Trace.open`, automatic in
-replay/fork/CLI), and `rewind compact` archival gzip.
+replay/fork/CLI), and `rewind compact` archival gzip; embeddings recording
+(`patch_openai()`/`patch_litellm()`); native Mistral, Cohere (v2 + legacy v1
+embed/rerank), Gemini (google-genai), Groq, Together AI, and Fireworks
+providers, each a thin instantiation of the same `_Surface` mechanism (see
+"The trap" above for what's still not covered); an 18-scenario real-agent
+e2e battery (LangGraph/pydantic-ai, tool-calling, record→replay) proving
+every native provider through an actual multi-step agent, not just direct
+SDK calls.
 v0.5 — record/replay/fork, strict/ordered/fuzzy/parallel matching,
 `rewind diff`, full-screen TUI + line stepper, token/cost accounting in
 `rewind stats`, pytest plugin, `@rewind.memory`, auto-patching for
@@ -626,8 +734,13 @@ OpenAI (chat.completions + Responses API, incl. `.parse`/`.stream`/`with_raw_res
 Anthropic, litellm, and
 MCP (sync + async + streaming), mid-flight breakpoints (`break_at`/`on_step`),
 optional embedding similarity (`agent-rewind[embeddings]`).
-Roadmap: `patch_gemini()` (now a ~30-line surface descriptor), per-run cost
-budgets, HTML trace export.
+Roadmap: xAI recording (designed — see `docs/xai-design.md`; gRPC/protobuf
+and stateful, needs a fingerprint-from-instance-state extension to the
+surface mechanism, not just a new instantiation of it), AWS Bedrock
+recording (designed — see `docs/bedrock-design.md`; a botocore-level hook,
+deliberately outside the surface mechanism), the legacy
+`google-generativeai` package (the unified `google-genai` SDK is covered),
+per-run cost budgets, HTML trace export.
 
 ## License
 

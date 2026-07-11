@@ -268,3 +268,50 @@ def test_no_session_is_transparent_passthrough_and_unpatch_restores(tmp_path):
     finally:
         unpatch()
     assert FakeCompletions.create is original
+
+
+def test_stream_method_surface_records_and_replays(tmp_path):
+    """`stream_method=True` marks INHERENTLY-streaming methods (mistral
+    chat.stream, cohere chat_stream, gemini generate_content_stream): the call
+    IS the stream, with no stream=True kwarg. The ladder must take the stream
+    branch unconditionally for such surfaces."""
+    from rewind.integrations import _build_sync_wrapper, _install_patch, _Surface
+
+    class StreamOnly:
+        live_calls = 0
+
+        def stream(self, **kwargs):
+            StreamOnly.live_calls += 1
+
+            def gen():
+                yield FakeChunk({"delta": "he"})
+                yield FakeChunk({"delta": "llo"})
+
+            return gen()
+
+    surface = _Surface(
+        event_name="fakeprov.chat.stream",
+        revive=lambda d, kw: d,
+        revive_chunk=lambda c: c,
+        stream_method=True,   # no stream kwarg anywhere
+        has_raw=False,
+    )
+    undo = _install_patch(
+        StreamOnly, "stream", lambda orig: _build_sync_wrapper(orig, surface)
+    )
+    try:
+        path = tmp_path / "sm.rewind"
+        client = StreamOnly()
+        with rewind.record(path):
+            live = [c.delta for c in client.stream(model="fake-1")]
+        assert live == ["he", "llo"]
+        ev = rewind.Trace.load(path).events[0]
+        assert "__rewind_stream__" in ev.response, "must record AS a stream"
+
+        calls = StreamOnly.live_calls
+        with rewind.replay(path, require_full_consumption=True):
+            replayed = [c["delta"] for c in client.stream(model="fake-1")]
+        assert replayed == ["he", "llo"]
+        assert StreamOnly.live_calls == calls  # offline
+    finally:
+        undo()

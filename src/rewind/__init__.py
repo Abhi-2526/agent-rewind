@@ -31,10 +31,16 @@ from .integrations import (
     ReviveFallbackWarning,
     auto_patch,
     patch_anthropic,
+    patch_cohere,
+    patch_fireworks,
+    patch_gemini,
+    patch_groq,
     patch_litellm,
     patch_mcp,
+    patch_mistral,
     patch_openai,
     patch_thread_pool,
+    patch_together,
 )
 from .diff import DiffEntry, TraceDiff, diff_traces, render_text
 from .errors import (
@@ -67,7 +73,7 @@ from .session import (
 )
 from .trace import Event, LossySerializationWarning, Trace
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "record",
@@ -80,8 +86,14 @@ __all__ = [
     "patch_openai",
     "patch_litellm",
     "patch_anthropic",
+    "patch_cohere",
+    "patch_fireworks",
+    "patch_gemini",
+    "patch_groq",
     "patch_mcp",
+    "patch_mistral",
     "patch_thread_pool",
+    "patch_together",
     "Trace",
     "Event",
     "Session",

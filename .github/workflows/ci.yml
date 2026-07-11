@@ -20,6 +20,10 @@ jobs:
       - run: ruff check src tests
       - run: mypy src/rewind
 
+  # The zero-dependency core, across every supported Python. Deliberately
+  # installs only `.[dev]` -- no provider SDK -- so these legs stay fast and
+  # every real-SDK/framework test guards itself with pytest.importorskip and
+  # skips cleanly here. Provider-integration coverage lives in the job below.
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -33,3 +37,29 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest
       # $0 forever: no test touches a network or an API key.
+
+  # Every provider SDK + the real-framework e2e battery (tests/e2e/), on ONE
+  # Python version -- this is what actually exercises patch_openai() /
+  # patch_anthropic() / patch_litellm() / patch_mistral() / patch_cohere() /
+  # patch_gemini() / patch_groq() / patch_together() / patch_fireworks() /
+  # patch_mcp() and the 13-scenario framework battery.
+  # Without this job, `test` above passes by skipping every one of those
+  # tests (pip install -e ".[dev]" alone pulls in no provider SDK and not
+  # even httpx) -- confirmed by reproducing exactly that: 56 tests silently
+  # skipped, 0 failures, a fully "green" but untested run. Pinned to one
+  # Python version (not the full matrix) to keep install time bounded; the
+  # zero-dependency core above already covers cross-version compatibility of
+  # rewind's own code, and the sdk-canary workflow separately tracks drift
+  # against each SDK's latest release.
+  provider-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,openai,anthropic,litellm,mcp,mistral,cohere,gemini,groq,together,fireworks,e2e]"
+      - run: pytest
+      # Still $0: every provider call in every test goes through
+      # httpx.MockTransport / a scripted local server -- never a live network
+      # call or a real API key.

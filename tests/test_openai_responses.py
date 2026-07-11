@@ -719,3 +719,48 @@ def test_responses_replay_yields_typed_response_with_working_usage(tmp_path):
         assert rep.output_text == "hello from responses"
     finally:
         unpatch()
+
+
+def test_patch_openai_covers_azure_openai_client(tmp_path):
+    """Documented README claim, verified: patch_openai() covers AzureOpenAI
+    for free -- it's a subclass of OpenAI that only overrides __init__ (auth
+    + azure_endpoint/api_version/deployment URL construction), inheriting
+    .chat/.embeddings unmodified, so the class-level patch on Completions/
+    Embeddings applies regardless. Exercised over Azure's genuinely
+    different wire path (api-version query param, /openai/deployments/<name>/
+    ... URL shape), not just a base_url swap on the public client."""
+    openai = pytest.importorskip("openai")
+    httpx = pytest.importorskip("httpx")
+
+    poison = {"on": False}
+
+    def handler(request):
+        assert not poison["on"], "LIVE network during replay"
+        assert "api-version" in str(request.url), (
+            f"not an Azure-shaped request: {request.url}"
+        )
+        return httpx.Response(200, json=_response_body("gpt-4o-2024-08-06"))
+
+    client = openai.AzureOpenAI(
+        api_key="azure-test-key",
+        azure_endpoint="https://my-resource.openai.azure.com",
+        api_version="2024-10-21",
+        azure_deployment="gpt-4o-deployment",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    path = tmp_path / "azure.rewind"
+    unpatch = patch_openai()
+    try:
+        with rewind.record(path):
+            live = client.responses.create(model="gpt-4o-deployment", input="hi")
+        assert rewind.Trace.load(path).events[0].name == "openai.responses.create"
+
+        poison["on"] = True
+        with rewind.replay(path, require_full_consumption=True):
+            replayed = client.responses.create(
+                model="gpt-4o-deployment", input="hi"
+            )
+        assert replayed.output_text == live.output_text == "hello from responses"
+    finally:
+        unpatch()

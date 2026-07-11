@@ -1,8 +1,11 @@
 """Stateful httpx.MockTransport LLM server for driving REAL agent frameworks
-offline (no API keys, no network). Serves scripted responses per call for both
-the OpenAI Responses API (/responses) and Chat Completions (/chat/completions),
-streaming and not. `poison()` makes every subsequent request raise -- used to
-prove rewind replay touches zero sockets.
+offline (no API keys, no network). Serves scripted responses per call for the
+OpenAI Responses API (/responses), Chat Completions (/chat/completions --
+also hit by Groq, Together, Fireworks, and Mistral, all Stainless/openai-
+shaped-enough to share the same queue and body builders), Anthropic Messages
+(/messages), Cohere v2 chat (/v2/chat), and Gemini generateContent (path
+ending ":generateContent"). Streaming and not. `poison()` makes every
+subsequent request raise -- used to prove rewind replay touches zero sockets.
 """
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ class ScriptedServer:
         self._responses: list[Any] = []      # queue for /responses
         self._chat: list[Any] = []            # queue for /chat/completions
         self._messages: list[Any] = []        # queue for /messages (anthropic)
+        self._cohere: list[Any] = []          # queue for /v2/chat
+        self._gemini: list[Any] = []          # queue for *:generateContent
         self.poisoned = False
         self.calls: list[str] = []            # path log
         self.request_bodies: list[dict] = []  # captured request JSON
@@ -36,6 +41,12 @@ class ScriptedServer:
 
     def queue_message(self, body: dict) -> "ScriptedServer":
         self._messages.append(("json", body)); return self
+
+    def queue_cohere(self, body: dict) -> "ScriptedServer":
+        self._cohere.append(("json", body)); return self
+
+    def queue_gemini(self, body: dict) -> "ScriptedServer":
+        self._gemini.append(("json", body)); return self
 
     # -- error injection (drive a framework into an SDK exception) ------------
     def queue_chat_error(self, status: int = 500, message: str = "boom",
@@ -70,9 +81,17 @@ class ScriptedServer:
         if path.endswith("/responses"):
             queue = self._responses
         elif path.endswith("/chat/completions"):
+            # Also hit by Groq, Together, Fireworks (Stainless clones) and
+            # Mistral (its own SDK, but the same /v1/chat/completions path
+            # and an openai-shaped response body) -- confirmed by inspection,
+            # not assumed, so they share this queue instead of duplicating it.
             queue = self._chat
         elif path.endswith("/messages"):
             queue = self._messages
+        elif path.endswith("/v2/chat"):
+            queue = self._cohere
+        elif path.endswith(":generateContent"):
+            queue = self._gemini
         else:
             return httpx.Response(404, json={"error": f"unmocked path {path}"})
         if not queue:
@@ -178,4 +197,54 @@ def msg_tool_use(name: str, tool_input: dict, *, tool_id="toolu_1",
         "content": [{"type": "tool_use", "id": tool_id, "name": name, "input": tool_input}],
         "stop_reason": "tool_use", "stop_sequence": None,
         "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+    }
+
+
+# -- Cohere v2 chat body builders --------------------------------------------
+
+def cohere_message(text: str, *, id="chat-1", in_tok=5, out_tok=3) -> dict:
+    return {
+        "id": id,
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+        "finish_reason": "COMPLETE",
+        "usage": {"billed_units": {"input_tokens": in_tok, "output_tokens": out_tok},
+                  "tokens": {"input_tokens": in_tok, "output_tokens": out_tok}},
+    }
+
+
+def cohere_tool_call(name: str, arguments: dict, *, call_id="call_1",
+                     id="chat-tool-1", in_tok=15, out_tok=10) -> dict:
+    return {
+        "id": id,
+        "message": {"role": "assistant", "content": [], "tool_plan": "checking",
+                    "tool_calls": [{"id": call_id, "type": "function",
+                                    "function": {"name": name,
+                                                 "arguments": json.dumps(arguments)}}]},
+        "finish_reason": "TOOL_CALL",
+        "usage": {"billed_units": {"input_tokens": in_tok, "output_tokens": out_tok}},
+    }
+
+
+# -- Gemini generateContent body builders ------------------------------------
+
+def gemini_message(text: str, *, model_version="gemini-2.0-flash",
+                   in_tok=4, out_tok=3) -> dict:
+    return {
+        "candidates": [{"content": {"parts": [{"text": text}], "role": "model"},
+                        "finishReason": "STOP", "index": 0}],
+        "usageMetadata": {"promptTokenCount": in_tok, "candidatesTokenCount": out_tok,
+                          "totalTokenCount": in_tok + out_tok},
+        "modelVersion": model_version,
+    }
+
+
+def gemini_function_call(name: str, args: dict, *, model_version="gemini-2.0-flash",
+                         in_tok=10, out_tok=5) -> dict:
+    return {
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": name, "args": args}}]},
+            "finishReason": "STOP", "index": 0}],
+        "usageMetadata": {"promptTokenCount": in_tok, "candidatesTokenCount": out_tok,
+                          "totalTokenCount": in_tok + out_tok},
+        "modelVersion": model_version,
     }

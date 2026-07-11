@@ -1,10 +1,13 @@
-# Weekly canary against the LATEST provider SDK releases.
+# Weekly canary against the LATEST provider SDK + framework releases.
 #
 # rewind hooks SDK internals that can move in any point release (see the
-# README "Compatibility" section). PR CI stays deterministic (whatever the
-# dev extras resolve); this job answers a different question -- "did an
-# openai/anthropic/litellm/mcp release published since last week break
-# recording, replay, or revival?" -- before a user finds out.
+# README "Compatibility" section). PR CI's provider-integration job pins
+# whatever `pip install -e ".[...]"` resolves at review time (deterministic,
+# reviewable); this job answers a different question -- "did an
+# openai/anthropic/litellm/mistralai/cohere/google-genai/groq/together/
+# fireworks-ai/mcp/langgraph/openai-agents/pydantic-ai release published
+# since last week break recording, replay, or revival?" -- before a user
+# finds out.
 name: sdk-canary
 
 on:
@@ -21,11 +24,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      # Latest of everything rewind patches, unpinned on purpose.
-      - run: pip install --upgrade openai anthropic litellm mcp httpx
-      - run: pip list | grep -Ei "^(openai|anthropic|litellm|mcp|httpx) "
+      # Latest of everything rewind patches AND everything the e2e battery's
+      # real-framework scenarios are built on, unpinned on purpose.
+      - run: pip install --upgrade openai anthropic litellm mcp httpx mistralai cohere google-genai groq together fireworks-ai langgraph langchain-openai langchain-groq langchain-fireworks openai-agents pydantic-ai
+      - run: pip list | grep -Ei "^(openai|anthropic|litellm|mcp|httpx|mistralai|cohere|google-genai|groq|together|fireworks-ai|langgraph|langchain|agents|pydantic-ai) "
       - run: ruff check src tests
       - run: mypy src/rewind
-      # The suite drives the REAL SDKs over in-process mock transports; e2e
-      # framework tests skip themselves when a framework isn't installed.
+      # The suite drives the REAL SDKs over in-process mock transports /
+      # scripted local servers; every provider and e2e-framework test
+      # guards its import so a version that dropped a package still runs
+      # the rest of the suite instead of erroring out.
       - run: pytest

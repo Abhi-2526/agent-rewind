@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-rewind"
-version = "0.6.0"
+version = "0.7.0"
 description = "Record, replay, and time-travel-debug LLM agent runs."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,13 +27,68 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "hypothesis>=6", "ruff", "mypy"]
+# httpx is the test suite's mock-transport tool (real provider SDKs driven
+# offline, never a live network call) -- a test dependency, not a runtime
+# one; it lives here rather than under a provider extra because dozens of
+# test files across every provider share the one harness.
+dev = ["pytest>=8", "hypothesis>=6", "ruff", "mypy", "httpx"]
 embeddings = ["sentence-transformers>=2.2"]
 # Provider SDKs are optional: patch_* imports them lazily. These extras are a
 # convenience for pinning a compatible version; the core never imports them.
 openai = ["openai>=1.40"]
 anthropic = ["anthropic>=0.40"]
 mcp = ["mcp>=1.0"]
+# Floor reflects what's actually been run this project (litellm 1.91.x in
+# both test environments), not an independently bisected minimum the way
+# cohere/gemini below are -- tighten it if an older version is ever found
+# to misbehave.
+litellm = ["litellm>=1.90"]
+mistral = ["mistralai>=1.0"]
+# Floor verified, not guessed: cohere<6.0 either predates ClientV2 (the v2 API
+# this integration targets; introduced ~5.7-5.9) or, at 5.9-5.13, has a
+# self-inconsistent model_dump()/construct_type() round-trip for the embed
+# response's nested `embeddings` field (an upstream SDK bug, not a rewind
+# gap) -- confirmed by running the full test suite at 5.6/5.9/5.13/6.1/7.0.
+cohere = ["cohere>=6.0"]
+# Floor verified: httpx_client/httpx_async_client injection on HttpOptions
+# (what patch_gemini()'s tests use to mock the transport) doesn't exist
+# before ~1.50; confirmed by bisecting 1.5/1.10/1.30/1.40/1.50.
+gemini = ["google-genai>=1.50"]
+# Floor is 0.37, not 1.0, for a real reason found while wiring up the e2e
+# battery: langchain-groq (even at its latest, 1.1.3) requires
+# `groq<1.0.0,>=0.30.0` -- it hasn't picked up Groq's 1.x SDK yet -- so a
+# `>=1.0` floor here made `agent-rewind[groq,e2e]` uninstallable (pip
+# ResolutionImpossible). Ran the full test suite against groq==0.37.1 (the
+# top of langchain-groq's compatible range) and it passes clean: the
+# Groq/AsyncGroq client, Completions/AsyncCompletions naming,
+# _models.construct_type, and the "raw" with_raw_response header convention
+# all already exist there, verified, not assumed.
+groq = ["groq>=0.37"]
+# Floor verified, not guessed: together<2.0 (through 1.5.35, which prints its
+# own "SDK 2.0 is now available" migration banner) is the pre-rewrite
+# architecture -- `ChatCompletions`/`AsyncChatCompletions` naming, no
+# `together._models` module at all. 2.0.0 is the Stainless-rewrite
+# `CompletionsResource`/`construct_type` architecture this integration
+# targets; confirmed by installing both 1.5.35 and 2.0.0 and running the
+# full test suite (fails loudly-but-gracefully via PatchGapWarning at 1.5.35,
+# passes clean at 2.0.0).
+together = ["together>=2.0"]
+# Floor verified, not guessed: fireworks-ai<1.0 (up to 0.19.20) is a wholly
+# different build/control-plane SDK (LLM, Dataset, SupervisedFineTuningJob --
+# no `Fireworks` inference client at all); 1.2.0 is the Stainless-rewrite
+# inference client this integration targets, and its only 1.x release so far.
+fireworks = ["fireworks-ai>=1.2.0"]
+# The real-framework end-to-end battery (tests/e2e/): agents built on top of
+# the provider SDKs above, each import-guarded (pytest.importorskip) so the
+# suite degrades gracefully without this extra -- install it to run the
+# whole battery, e.g. in CI's provider-integration job. Mistral/Cohere/Gemini
+# scenarios run through pydantic-ai (already listed) rather than a LangChain
+# integration -- no separate langchain-mistralai/-cohere/-google-genai
+# needed. Groq and Fireworks DO need their own LangChain packages (their
+# integrations construct the real native SDK, unlike langchain-together,
+# which secretly wraps openai.OpenAI(base_url=...) and needs neither).
+e2e = ["langgraph", "langchain-openai", "openai-agents", "pydantic-ai",
+       "langchain-groq", "langchain-fireworks"]
 
 [project.scripts]
 rewind = "rewind.cli:main"
