@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Docs: **README restructured** -- it had grown to 747 lines mixing
+  onboarding content with exhaustive reference material (full API tables,
+  per-provider SDK internals, tested-version ranges, design/concurrency
+  notes), making it hard to scan. Split into a tight, use-case-driven
+  README (289 lines: badges, quickstart, a provider table, a new "Use
+  cases" section organized around why you'd reach for rewind --
+  CI regression testing, reproducing a bug offline, time-travel debugging,
+  diffing two runs, cost tracking -- CLI cheatsheet, and a "Learn more"
+  section) plus four new reference docs carrying everything else verbatim:
+  `docs/api-reference.md` (every export), `docs/providers.md` (per-provider
+  coverage detail, the `base_url` trap, compatibility/tested SDK versions),
+  `docs/known-limitations.md` (the honest-edges list), `docs/internals.md`
+  (trace format, determinism, concurrency, matching internals). The
+  README's old "Status" section (a duplicate, versioned feature list) is
+  gone -- CHANGELOG.md is the single source of truth for release history.
+  Every internal cross-link (anchors included) verified programmatically,
+  not by eye.
+
 ## 0.7.0 (2026-07-11)
 
 - Feature: **real multi-step agent e2e coverage for every native provider
