@@ -31,7 +31,7 @@ from typing import Any, Protocol
 
 from .errors import DivergenceError
 from .similarity import similarity
-from .trace import Event, Trace
+from .trace import Event, Trace, resolve_blobs
 
 
 class Matcher(Protocol):
@@ -145,13 +145,17 @@ class FuzzyMatcher:
         window_end = min(cursor + self.window, limit)
         best: Event | None = None
         best_sim = 0.0
+        # On a v2 trace the recorded request is a blob MARKER; comparing an
+        # incoming payload against a sha scores ~0 and would refuse even a
+        # byte-identical request. Put the content back inline first (no-op on v1).
+        resolver = trace.blob_resolver()
         for ev in trace.events[cursor:window_end]:
             if ev.kind != kind or ev.name != name:
                 continue
             if ev.fingerprint == fp:
                 best, best_sim = ev, 1.0
                 break
-            sim = similarity(ev.request, request)
+            sim = similarity(resolve_blobs(ev.request, resolver), request)
             if sim > best_sim:
                 best, best_sim = ev, sim
         if best is None or best_sim < self.threshold:
@@ -187,13 +191,16 @@ class FuzzyMatcher:
         candidates = trace.events[cursor : cursor + self.window]
         best: Event | None = None
         best_sim = 0.0
+        # See serve_prefix: a v2 trace stores large requests as blob markers,
+        # which must be inlined before any similarity comparison.
+        resolver = trace.blob_resolver()
         for ev in candidates:
             if ev.kind != kind or ev.name != name:
                 continue
             if ev.fingerprint == fp:
                 best, best_sim = ev, 1.0
                 break
-            sim = similarity(ev.request, request)
+            sim = similarity(resolve_blobs(ev.request, resolver), request)
             if sim > best_sim:
                 best, best_sim = ev, sim
 

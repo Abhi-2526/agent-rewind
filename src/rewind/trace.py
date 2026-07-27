@@ -463,6 +463,53 @@ def _revive_blob(marker: dict[str, Any], resolve: "Callable[[str], bytes]") -> A
     )
 
 
+def resolve_blobs(payload: Any, resolve: "Callable[[str], bytes] | None") -> Any:
+    """Inverse of `externalize_blobs`: put externalized content back INLINE.
+
+    Returns the payload in exactly the shape it would have had if the trace had
+    been recorded without `externalize=` -- a "str" blob becomes the string, a
+    "bytes" blob becomes the same `__bytes_utf8__`/`__bytes_hex__` marker
+    `to_jsonable` would have written. That equivalence is the point: matching,
+    diffing, and display can all treat a v2 trace exactly like a v1 one.
+
+    Distinct from `from_jsonable`, which additionally revives bytes markers to
+    real `bytes` -- correct when SERVING a response to the agent, wrong for the
+    read-side paths here, where the incoming side still carries markers and any
+    asymmetry would register as a spurious difference.
+
+    Best effort: a marker whose blob cannot be read is left in place rather than
+    raising, so a viewer never crashes on a trace whose `.blobs/` directory went
+    missing. Replay itself still fails loudly on that (see `blob_resolver`).
+    """
+    if resolve is None:
+        return payload
+
+    def inline(marker: dict[str, Any]) -> Any:
+        raw = resolve(str(marker["sha256"]))
+        if marker.get("kind") == "str":
+            return raw.decode("utf-8")
+        try:
+            return {"__bytes_utf8__": raw.decode("utf-8")}
+        except UnicodeDecodeError:
+            return {"__bytes_hex__": raw.hex()}
+
+    def walk(obj: Any) -> Any:
+        if isinstance(obj, list):
+            return [walk(x) for x in obj]
+        if isinstance(obj, dict):
+            if len(obj) == 1:
+                blob = obj.get(BLOB_KEY)
+                if isinstance(blob, dict) and isinstance(blob.get("sha256"), str):
+                    try:
+                        return inline(blob)
+                    except Exception:
+                        return obj  # unreadable blob: leave the marker visible
+            return {k: walk(v) for k, v in obj.items()}
+        return obj
+
+    return walk(payload)
+
+
 def iter_blob_shas(payload: Any) -> "Iterator[str]":
     """Yield every blob sha a canonicalized payload references (for copying a
     trace's blobs alongside it — dump(), fork(save_as=…))."""

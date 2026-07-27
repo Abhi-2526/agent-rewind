@@ -102,4 +102,4 @@ passthrough when no session is active.
 | `rewind show <trace> [-v] [-i]` | list every step; `-v` adds request/response previews; `-i` opens the interactive stepper (`n`/`p`/`j <step>`/`q`) |
 | `rewind stats <trace>` | recording timestamp, event counts by kind, error count, total recorded live time, first error |
 | `rewind diff <a> <b> [-v] [-c N]` | semantic diff with first-divergence report; `-c` sets context steps; **exit code 1 on divergence** (CI gate) |
-| `rewind compact <trace> [-o PATH]` | gzip a finished trace for archival (10–50× on repeated-history runs); loads transparently everywhere |
+| `rewind compact <trace> [-o PATH] [--force]` | gzip a finished trace for archival (10–50× on repeated-history runs); loads transparently everywhere. Refuses to write over its own input, or over an existing file without `--force` |

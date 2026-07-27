@@ -28,14 +28,21 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .similarity import canonicalize, similarity
-from .trace import Event, Trace
+from .trace import Event, Trace, resolve_blobs
 
 
-def event_identity(ev: Event) -> str:
-    """What makes two events 'the same step': call identity plus outcome."""
+def event_identity(ev: Event, resolve: "Any | None" = None) -> str:
+    """What makes two events 'the same step': call identity plus outcome.
+
+    `resolve` is the owning trace's blob resolver (`Trace.blob_resolver()`).
+    Without it, an event from a v2 (externalized) trace hashes its blob MARKER
+    while the same event recorded inline hashes the content, so two recordings
+    of one run would never align -- a false divergence on every large payload.
+    """
     outcome = ev.error if ev.error is not None else ev.response
     canonical = json.dumps(
-        {"fp": ev.fingerprint, "outcome": outcome}, sort_keys=True, default=repr
+        {"fp": ev.fingerprint, "outcome": resolve_blobs(outcome, resolve)},
+        sort_keys=True, default=repr,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
@@ -90,8 +97,11 @@ def diff_traces(
         b_path = str(b)
         b = Trace.open(b)
 
-    ids_a = [event_identity(e) for e in a.events]
-    ids_b = [event_identity(e) for e in b.events]
+    # Each trace resolves its OWN blobs, so an externalized recording and a
+    # plain recording of the same run compare as equal.
+    res_a, res_b = a.blob_resolver(), b.blob_resolver()
+    ids_a = [event_identity(e, res_a) for e in a.events]
+    ids_b = [event_identity(e, res_b) for e in b.events]
     sm = difflib.SequenceMatcher(None, ids_a, ids_b, autojunk=False)
 
     diff = TraceDiff(a_path=a_path, b_path=b_path)
@@ -110,9 +120,16 @@ def diff_traces(
             span_b = list(range(j1, j2))
             for ai, bi in zip(span_a, span_b):
                 ev_a, ev_b = a.events[ai], b.events[bi]
-                sim = 0.5 * similarity(ev_a.request, ev_b.request) + 0.5 * similarity(
-                    ev_a.response if ev_a.error is None else ev_a.error,
-                    ev_b.response if ev_b.error is None else ev_b.error,
+                sim = 0.5 * similarity(
+                    resolve_blobs(ev_a.request, res_a),
+                    resolve_blobs(ev_b.request, res_b),
+                ) + 0.5 * similarity(
+                    resolve_blobs(
+                        ev_a.response if ev_a.error is None else ev_a.error, res_a
+                    ),
+                    resolve_blobs(
+                        ev_b.response if ev_b.error is None else ev_b.error, res_b
+                    ),
                 )
                 diff.entries.append(DiffEntry("changed", ev_a, ev_b, similarity=sim))
             for ai in span_a[len(span_b):]:

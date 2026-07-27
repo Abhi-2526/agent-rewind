@@ -22,6 +22,30 @@ SimilarityFn = Callable[[Any, Any], float]
 
 _token_re = re.compile(r"\w+", re.UNICODE)
 
+# difflib's matcher is O(n*m) in the worst case, and `autojunk=False` (which we
+# need -- autojunk discards any element appearing in >1% of a long string,
+# which for prose means discarding most of the alphabet and wildly inflating
+# the ratio) removes the heuristic that would otherwise cut it short. On a
+# 40 KB prompt one comparison measured ~18 SECONDS, and `match="fuzzy"` runs up
+# to `window` comparisons per call, so a realistic trace effectively hangs.
+#
+# Bound what the quadratic half sees: compare a head+tail sample instead of the
+# whole string. Prompts share a long boilerplate head and drift at the tail, so
+# both ends are exactly where the signal is. The token-Jaccard half still reads
+# the FULL text (it is linear), so nothing in the middle is ignored outright.
+#
+# 2000 measured against the 40 KB case above: 18 s -> 59 ms, with the blended
+# score moving 0.8556 -> 0.8541 (0.2%), far inside any usable threshold. Raising
+# it to 4000 costs 4x the time to recover that 0.2%.
+_RATIO_SAMPLE_CHARS = 2000
+
+
+def _sampled(s: str) -> str:
+    if len(s) <= _RATIO_SAMPLE_CHARS:
+        return s
+    half = _RATIO_SAMPLE_CHARS // 2
+    return s[:half] + s[-half:]
+
 
 def canonicalize(value: Any) -> str:
     """Stable text form of a request/response for similarity comparison."""
@@ -40,7 +64,9 @@ def lexical_similarity(a: Any, b: Any) -> float:
     ca, cb = canonicalize(a), canonicalize(b)
     if ca == cb:
         return 1.0
-    ratio = difflib.SequenceMatcher(None, ca, cb, autojunk=False).ratio()
+    ratio = difflib.SequenceMatcher(
+        None, _sampled(ca), _sampled(cb), autojunk=False
+    ).ratio()
     ta = set(_token_re.findall(ca.lower()))
     tb = set(_token_re.findall(cb.lower()))
     union = ta | tb

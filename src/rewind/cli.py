@@ -15,7 +15,7 @@ from typing import Any
 from .accounting import ModelPrice, account
 from .diff import diff_traces, render_text
 from .errors import TraceFormatError
-from .trace import Event, Trace
+from .trace import Event, Trace, resolve_blobs
 
 
 def _fmt_ts(ts: float) -> str:
@@ -44,13 +44,17 @@ def _err_field(error: "dict[str, str] | None", key: str) -> str:
     return str(error.get(key, "?"))
 
 
-def _preview(value: Any, width: int = 60) -> str:
+def _preview(value: Any, width: int = 60, resolve: Any = None) -> str:
+    # Inline any externalized (v2) content first: a viewer that prints
+    # {"__rewind_blob__": {"sha256": ...}} where the prompt should be is
+    # useless, and blob resolution is exactly what `resolve` is for.
+    value = resolve_blobs(value, resolve)
     s = json.dumps(value, default=repr) if not isinstance(value, str) else value
     s = s.replace("\n", "\\n")
     return s if len(s) <= width else s[: width - 3] + "..."
 
 
-def render_step(ev: Event, total: int) -> str:
+def render_step(ev: Event, total: int, resolve: Any = None) -> str:
     """One event, fully expanded -- shared by --interactive and tests."""
     status = (
         f"ERROR {_err_field(ev.error, 'type')}: {_err_field(ev.error, 'message')}"
@@ -60,10 +64,10 @@ def render_step(ev: Event, total: int) -> str:
     lines = [
         f"step {ev.seq}/{total - 1}  {ev.kind} '{ev.name}'  "
         f"{_fmt_ts(ev.ts)}  {_ms(ev.duration_ms):.1f}ms  {status}{live}",
-        f"  request:  {_preview(ev.request, 100)}",
+        f"  request:  {_preview(ev.request, 100, resolve)}",
     ]
     if not ev.error:
-        lines.append(f"  response: {_preview(ev.response, 100)}")
+        lines.append(f"  response: {_preview(ev.response, 100, resolve)}")
     return "\n".join(lines)
 
 
@@ -74,9 +78,10 @@ def _interactive(trace: Trace) -> int:
         return 0
     pos = 0
     total = len(trace.events)
+    resolve = trace.blob_resolver()
     print("commands: n=next  p=prev  j <step>=jump  q=quit\n")
     while True:
-        print(render_step(trace.events[pos], total))
+        print(render_step(trace.events[pos], total, resolve))
         try:
             cmd = input("rewind> ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -129,17 +134,18 @@ def cmd_show(args: argparse.Namespace) -> int:
         return _interactive(trace)
     meta = f"  meta={trace.meta}" if trace.meta else ""
     print(f"trace v{trace.version}  events={len(trace)}{meta}\n")
+    resolve = trace.blob_resolver()
     for ev in trace:
         status = f"ERR {_err_field(ev.error, 'type')}" if ev.error else "ok"
         live = " (live)" if ev.live else ""
         print(f"[{ev.seq:>3}] {_fmt_ts(ev.ts)}  {ev.kind:<6} {ev.name:<28} "
               f"{status:<16} {_ms(ev.duration_ms):>7.1f}ms{live}")
         if args.verbose:
-            print(f"      req:  {_preview(ev.request, 100)}")
+            print(f"      req:  {_preview(ev.request, 100, resolve)}")
             if ev.error:
                 print(f"      err:  {_preview(_err_field(ev.error, 'message'), 100)}")
             else:
-                print(f"      resp: {_preview(ev.response, 100)}")
+                print(f"      resp: {_preview(ev.response, 100, resolve)}")
     return 0
 
 
@@ -291,6 +297,7 @@ def cmd_compact(args: argparse.Namespace) -> int:
     10-50x. Blobs (`<trace>.blobs/`) stay in place -- a compacted
     `run.rewind.gz` keeps resolving against `run.rewind.blobs/`."""
     import gzip
+    import os
     import shutil
     from pathlib import Path
 
@@ -305,6 +312,26 @@ def cmd_compact(args: argparse.Namespace) -> int:
         return 2
     Trace.open(src)  # validate before archiving: refuse to compact garbage
     out = Path(args.output) if args.output else Path(str(src) + ".gz")
+    # Opening `out` for writing TRUNCATES it before a byte of `src` is read, so
+    # an output that resolves to the input destroys the trace -- and the size
+    # line printed below is stat()'d afterwards, so it would even report
+    # success. samefile(), not string equality: `-o /abs/path/to/run.rewind`
+    # from that directory is the same file spelled differently.
+    if out.exists() and os.path.samefile(src, out):
+        print(
+            f"rewind: error: output {out} is the input trace; compacting in "
+            f"place would destroy it. Omit -o (writes {src}.gz) or choose a "
+            f"different path.",
+            file=sys.stderr,
+        )
+        return 2
+    if out.exists() and not getattr(args, "force", False):
+        print(
+            f"rewind: error: {out} already exists; refusing to overwrite. "
+            f"Pass --force to replace it.",
+            file=sys.stderr,
+        )
+        return 2
     with open(src, "rb") as fin, gzip.open(out, "wb", compresslevel=9) as fout:
         shutil.copyfileobj(fin, fout)
     before, after = src.stat().st_size, out.stat().st_size
@@ -371,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
     p_compact.add_argument("trace")
     p_compact.add_argument("-o", "--output", metavar="PATH",
                            help="output path (default: <trace>.gz)")
+    p_compact.add_argument("-f", "--force", action="store_true",
+                           help="overwrite the output file if it already exists")
     p_compact.set_defaults(func=cmd_compact)
 
     args = parser.parse_args(argv)
