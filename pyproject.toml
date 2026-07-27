@@ -32,6 +32,14 @@ dependencies = []
 # one; it lives here rather than under a provider extra because dozens of
 # test files across every provider share the one harness.
 dev = ["pytest>=8", "hypothesis>=6", "ruff", "mypy", "httpx"]
+# The lint GATE's tooling, pinned. Kept out of `dev` on purpose: `dev` is for
+# working on the project (float freely, get the newest checks), while this is
+# what CI votes with, and those want opposite update policies. Unpinned, they
+# were the same thing -- which is how a routine `pip install ruff` in CI turned
+# the lint job red on code nobody had touched (ruff 0.16 expanded its default
+# rule selection from ~40 rules to 413). Bump these deliberately, with any
+# resulting fixes in the same commit.
+lint = ["ruff>=0.16,<0.17", "mypy>=2.3,<3"]
 embeddings = ["sentence-transformers>=2.2"]
 # Provider SDKs are optional: patch_* imports them lazily. These extras are a
 # convenience for pinning a compatible version; the core never imports them.

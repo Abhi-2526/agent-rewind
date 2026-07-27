@@ -9,6 +9,14 @@ jobs:
   # A dedicated, PR-gating lint job: ruff (style) + mypy --strict (types).
   # Split from the test matrix so "lint" is its own required status check
   # and style/type failures are visible at a glance, not buried in one leg.
+  #
+  # The tool versions are pinned in the `lint` extra, not floating. This job
+  # went red repo-wide once already without a single line of source changing:
+  # ruff 0.16 expanded its DEFAULT rule selection from ~40 rules to 413, and
+  # because `ruff` was installed unpinned the gate quietly became a different
+  # linter overnight (327 errors on an untouched main). A gate whose rules can
+  # change without a commit is not a gate. `[tool.ruff.lint] select` in
+  # pyproject.toml pins WHAT is checked; the pin below pins the checker.
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -16,7 +24,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,lint]"
+      # Surfaced deliberately: if this job ever fails on untouched code, the
+      # first question is "did a tool release change under us?" -- so make the
+      # answer the first thing in the log rather than a bisect.
+      - run: ruff --version && mypy --version
       - run: ruff check src tests
       - run: mypy src/rewind
 
@@ -44,9 +56,10 @@ jobs:
   # patch_gemini() / patch_groq() / patch_together() / patch_fireworks() /
   # patch_mcp() and the 13-scenario framework battery.
   # Without this job, `test` above passes by skipping every one of those
-  # tests (pip install -e ".[dev]" alone pulls in no provider SDK and not
-  # even httpx) -- confirmed by reproducing exactly that: 56 tests silently
-  # skipped, 0 failures, a fully "green" but untested run. Pinned to one
+  # tests (`pip install -e ".[dev]"` pulls in httpx -- the mock-transport
+  # harness -- but no provider SDK, so every importorskip guard trips) --
+  # confirmed by reproducing exactly that: 65 tests silently skipped, 0
+  # failures, a fully "green" but untested run. Pinned to one
   # Python version (not the full matrix) to keep install time bounded; the
   # zero-dependency core above already covers cross-version compatibility of
   # rewind's own code, and the sdk-canary workflow separately tracks drift
