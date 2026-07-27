@@ -73,7 +73,7 @@ from .session import (
 )
 from .trace import Event, LossySerializationWarning, Trace
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "record",

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.8.0 (2026-07-27)
+
+A fix-only release, cut as a MINOR bump rather than a patch because one of
+the fixes changes an on-disk contract: the decorated-method fix below alters
+the fingerprint of any `@rewind.llm`/`@rewind.tool`/`@rewind.memory`-decorated
+**method**, so traces of decorated methods recorded with 0.7.0 or earlier must
+be re-recorded. Traces of plain decorated functions, and all provider-patch
+traces, are unaffected.
+
 - Fix (**data loss**): `rewind compact <trace> -o <same path>` **destroyed the
   trace**. `gzip.open(out, "wb")` truncates the output before a byte of the
   input is read, so the result was a 29-byte gzip of nothing -- and because
