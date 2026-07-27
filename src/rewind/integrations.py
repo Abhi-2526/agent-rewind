@@ -945,6 +945,24 @@ def _revive_anthropic_beta(data: Any) -> Any:
         return _revive_anthropic(None, data)
 
 
+def _revive_anthropic_parsed(data: Any, beta: bool = False) -> Any:
+    """Recorded JSON -> anthropic.types.ParsedMessage (best effort).
+
+    `messages.parse(..., output_format=Model)` returns a `ParsedMessage`, whose
+    content blocks carry the structured `parsed` payload. The SDK ships one
+    `ParsedMessage` for both namespaces (there is no `BetaParsedMessage`), so
+    both parse surfaces revive through here; a `beta` call degrades to
+    `BetaMessage` rather than plain `Message` when the parsed type is missing."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        from anthropic.types import ParsedMessage  # type: ignore[import-not-found]
+
+        return _construct_anthropic(ParsedMessage, data)
+    except Exception:
+        return _revive_anthropic_beta(data) if beta else _revive_anthropic(None, data)
+
+
 def _revive_anthropic_chunk(data: Any) -> Any:
     """Recorded JSON -> a concrete anthropic Raw*StreamEvent (best effort).
 
@@ -2782,8 +2800,23 @@ class _AnthropicStreamManager:
                 error=_stream_error(payload), step=_stream_step(payload),
             )
         self._mode = "record"
-        self._real_mgr = self._make_real()
-        real_stream = self._real_mgr.__enter__()
+        try:
+            self._real_mgr = self._make_real()
+            real_stream = self._real_mgr.__enter__()
+        except BaseException as e:
+            # The stream never opened (rate limit, auth, connection reset).
+            # Finalize the reserved event as an error AT OPEN, exactly like
+            # every other record path (_build_sync_wrapper, _build_async_wrapper,
+            # _RecordStreamingCM.__enter__): replay then raises at stream-open
+            # too, so an agent's `except RateLimitError: use_fallback()` takes
+            # the same branch it did live. Without this the recorder is left
+            # pending and Session.close() finalizes it as an empty SUCCESSFUL
+            # stream -- silently flipping the agent onto the happy path on
+            # replay and losing the exception from the trace entirely.
+            # BaseException, not Exception: a cancelled/timed-out open must
+            # record its reserved seq rather than leave a hole.
+            payload.finalize(error=e, at_open=True)
+            raise
         self._stream = _RecordingMessageStream(real_stream, payload, _dump_chunk)
         return self._stream
 
@@ -2822,8 +2855,15 @@ class _AsyncAnthropicStreamManager:
                 error=_stream_error(payload), step=_stream_step(payload),
             )
         self._mode = "record"
-        self._real_mgr = self._make_real()
-        real_stream = await self._real_mgr.__aenter__()
+        try:
+            self._real_mgr = self._make_real()
+            real_stream = await self._real_mgr.__aenter__()
+        except BaseException as e:
+            # See _AnthropicStreamManager.__enter__: a failed open must be
+            # recorded as an at-open error, not left to close() as an empty
+            # successful stream.
+            payload.finalize(error=e, at_open=True)
+            raise
         self._stream = _AsyncRecordingMessageStream(real_stream, payload, _dump_chunk)
         return self._stream
 
@@ -2837,22 +2877,33 @@ class _AsyncAnthropicStreamManager:
 
 
 def _patch_anthropic_stream(
-    anthropic: Any, messages_mod: Any, undos: list[Callable[[], None]]
+    anthropic: Any,
+    messages_mod: Any,
+    undos: list[Callable[[], None]],
+    *,
+    stream_name: str = "anthropic.messages.stream",
+    gap_key: str = "anthropic:messages.stream",
+    label: str = "messages.stream()",
 ) -> None:
     """Patch `Messages.stream`/`AsyncMessages.stream` (the context-manager
     helper) so it records/replays offline. A no-op if the SDK lacks the method.
     Both stream() methods are SYNC (the async-ness lives in the manager), and
-    neither internally calls create(), so patching them never double-records."""
-    stream_name = "anthropic.messages.stream"
+    neither internally calls create(), so patching them never double-records.
 
-    sync_target = messages_mod.Messages
+    Parameterized by namespace so the BETA `beta.messages.stream` gets the same
+    treatment: it builds its request through `self._post` directly, so the
+    class-level `create` patch does not reach it (see `_patch_anthropic_beta`).
+    """
+    sync_target = getattr(messages_mod, "Messages", None)
+    if sync_target is None:
+        return
     if not hasattr(sync_target, "stream"):
         _warn_patch_gap(
-            "anthropic:messages.stream",
-            "could not hook anthropic messages.stream(): the installed SDK "
-            "does not expose it on Messages, so the stream() helper will run "
-            "live, unrecorded. The SDK layout moved -- check for a newer "
-            "rewind release.",
+            gap_key,
+            f"could not hook anthropic {label}: the installed SDK "
+            f"does not expose it on Messages, so the stream() helper will run "
+            f"live, unrecorded. The SDK layout moved -- check for a newer "
+            f"rewind release.",
         )
     if hasattr(sync_target, "stream"):
 
@@ -2869,6 +2920,15 @@ def _patch_anthropic_stream(
         undos.append(_install_patch(sync_target, "stream", _build_stream))
 
     atarget = getattr(messages_mod, "AsyncMessages", None)
+    if atarget is not None and not hasattr(atarget, "stream"):
+        # The sync twin warns above; without this an SDK that moved only the
+        # async method would go unrecorded with no diagnostic at all.
+        _warn_patch_gap(
+            gap_key + ":async",
+            f"could not hook anthropic {label} on AsyncMessages: async "
+            f"stream() calls will run live, unrecorded. The SDK layout moved "
+            f"-- check for a newer rewind release.",
+        )
     if atarget is not None and hasattr(atarget, "stream"):
 
         def _build_astream(original: Any) -> Any:
@@ -2915,6 +2975,27 @@ def patch_anthropic() -> Callable[[], None]:
         messages_create, is_async=True, gap="anthropic messages.create",
     )
 
+    # `messages.parse` (structured output) builds its request through _post
+    # directly rather than delegating to create(), so the class-level create
+    # patch does not reach it -- unpatched it recorded nothing and replayed
+    # LIVE. Never streams.
+    messages_parse = _Surface(
+        event_name="anthropic.messages.parse",
+        revive=lambda d, kw: _revive_anthropic_parsed(d),
+        dump_raw=_dump_response,
+        dump_response=_dump_response,
+        supports_stream=False,
+    )
+    _install_surface(
+        undos, messages_mod.Messages, "parse", messages_parse, is_async=False,
+        gap="anthropic messages.parse (structured output)",
+    )
+    _install_surface(
+        undos, getattr(messages_mod, "AsyncMessages", None), "parse",
+        messages_parse, is_async=True,
+        gap="anthropic messages.parse (structured output)",
+    )
+
     _patch_anthropic_stream(anthropic, messages_mod, undos)
     _patch_anthropic_beta(anthropic, undos)
     _check_revival_canary("anthropic", "anthropic._models")
@@ -2958,6 +3039,35 @@ def _patch_anthropic_beta(anthropic: Any, undos: list[Callable[[], None]]) -> No
     _install_surface(
         undos, getattr(beta_mod, "AsyncMessages", None), "create",
         beta_create, is_async=True, gap="anthropic beta.messages.create",
+    )
+
+    # `beta.messages.parse` -- same _post-not-create story as the non-beta twin.
+    beta_parse = _Surface(
+        event_name="anthropic.beta.messages.parse",
+        revive=lambda d, kw: _revive_anthropic_parsed(d, beta=True),
+        dump_raw=_dump_response,
+        dump_response=_dump_response,
+        supports_stream=False,
+    )
+    _install_surface(
+        undos, getattr(beta_mod, "Messages", None), "parse",
+        beta_parse, is_async=False, gap="anthropic beta.messages.parse",
+    )
+    _install_surface(
+        undos, getattr(beta_mod, "AsyncMessages", None), "parse",
+        beta_parse, is_async=True, gap="anthropic beta.messages.parse",
+    )
+
+    # `beta.messages.stream()` -- the context-manager helper. It does NOT route
+    # through create() (it builds the request via _post itself), so the create
+    # patch above leaves it completely unintercepted: it recorded ZERO events,
+    # emitted no warning, and went to the LIVE NETWORK on every replay. Same
+    # manager as the non-beta helper, under its own event name.
+    _patch_anthropic_stream(
+        anthropic, beta_mod, undos,
+        stream_name="anthropic.beta.messages.stream",
+        gap_key="anthropic:beta.messages.stream",
+        label="beta.messages.stream()",
     )
 
 

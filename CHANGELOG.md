@@ -2,6 +2,110 @@
 
 ## Unreleased
 
+- Fix (**data loss**): `rewind compact <trace> -o <same path>` **destroyed the
+  trace**. `gzip.open(out, "wb")` truncates the output before a byte of the
+  input is read, so the result was a 29-byte gzip of nothing -- and because
+  the before/after sizes are `stat()`ed AFTER the write, it printed
+  `run.rewind (29 B) -> run.rewind (29 B), 1.0x smaller` and exited 0. The
+  trace was unrecoverable, from the one command in the CLI that writes.
+  Guarded with `os.path.samefile`, not string equality: `-o
+  /abs/path/to/run.rewind` from that directory is the same file spelled
+  differently and destroyed it too. Separately, `-o` silently overwrote ANY
+  existing file (including another valid trace); it now refuses unless
+  `--force` is passed.
+- Fix (**silent replay divergence**): an Anthropic `messages.stream()` that
+  failed at OPEN (rate limit, auth, connection reset) was recorded as a
+  *successful empty stream*. `_AnthropicStreamManager.__enter__` called the
+  real `__enter__()` with no `try/except`, so the unfinalized `StreamRecorder`
+  fell through to `Session.close()`, which finalizes pending streams as
+  `truncated=True` -- a non-error event with `error=None`. On replay the agent
+  therefore did NOT get its exception: an agent written as `except
+  RateLimitError: use_fallback_model()` took the FALLBACK branch live and the
+  PRIMARY branch on replay, returning empty text, with the recorded exception
+  missing from the trace entirely (so `rewind diff` and the TUI showed a clean
+  run). Both the sync and async managers now `finalize(error=e,
+  at_open=True)`, matching the five sibling record paths that already did.
+  `tests/test_error_recovery.py` covered the mid-iteration stream error but
+  not the open.
+- Fix (**live network during replay**): `client.beta.messages.stream(...)`,
+  `client.messages.parse(...)`, and `client.beta.messages.parse(...)` were
+  never patched. Each builds its request through `self._post` directly rather
+  than delegating to `create`, so the class-level `create` patch did not reach
+  them: they recorded ZERO events, emitted no `PatchGapWarning`, and hit the
+  LIVE NETWORK on every "offline" replay. The non-beta `stream()` twin was
+  patched; the beta one simply was not. All three surfaces are now installed
+  (`anthropic.beta.messages.stream`, `anthropic.messages.parse`,
+  `anthropic.beta.messages.parse`), reviving through a new
+  `_revive_anthropic_parsed`. `_patch_anthropic_stream` is now parameterized
+  by namespace so the two stream helpers cannot drift again, and it warns when
+  only the ASYNC `stream` is missing (previously only the sync twin warned).
+- Fix: **blob externalization (v2) was invisible to every read-side path.**
+  `from_jsonable(..., blobs=...)` was wired into replay delivery but nowhere
+  else, so a trace recorded with `externalize=N` broke three things at once:
+  `match="fuzzy"` compared incoming payloads against the `{"__rewind_blob__":
+  {"sha256": ...}}` MARKER (a 99.8%-identical 14 KB prompt scored 0.06 and
+  raised a spurious `DivergenceError` -- failing exactly on the drift case
+  fuzzy exists to absorb); `rewind diff` reported divergence and exit 1
+  between an externalized and a plain recording OF THE SAME RUN, breaking the
+  documented CI gate; and `rewind show -v` / `render_step` / the TUI detail
+  pane printed sha markers where the prompt should be. New
+  `trace.resolve_blobs()` is the exact inverse of `externalize_blobs` --
+  restoring the payload to the shape it would have had inline, bytes markers
+  included -- so matching, diffing, and display can all treat a v2 trace like
+  a v1 one. Deliberately NOT `from_jsonable`, which also revives bytes markers
+  to real `bytes`: correct when serving a response to the agent, wrong here,
+  where the incoming side still carries markers and any asymmetry registers as
+  a spurious difference. Unreadable blobs leave the marker in place rather
+  than raising, so a viewer never crashes on a trace whose `.blobs/` directory
+  went missing (replay still fails loudly).
+- Fix: **a decorated METHOD recorded its receiver**, so replaying an unchanged
+  program diverged. `@rewind.llm`/`@rewind.tool`/`@rewind.memory` put `self`
+  into the request; replay deliberately does not execute the body, so state
+  the body would have mutated never advanced -- and that frozen state was part
+  of the NEXT call's fingerprint. Recording `a.step("one"); a.step("two")` on
+  a dataclass agent that appends to `self.history`, then replaying the
+  byte-identical program, raised `DivergenceError` at step 1 with the
+  misleading hint "the agent code or prompt likely changed since this trace
+  was recorded". It had not. Serializing the receiver also wrote every
+  instance attribute to disk, api keys included. A first parameter named
+  `self`/`cls` is now recorded as `{"__rewind_receiver__": "<ClassName>"}`:
+  process-stable, immune to mutation, and still distinct per class so
+  identity matching keeps two classes' calls separable. Plain functions are
+  unaffected. Note this CHANGES the fingerprint of any decorated method, so
+  traces recorded with an older rewind must be re-recorded -- there was no
+  working usage to break (the second call always diverged), and not one
+  method was decorated anywhere in `tests/`, `examples/`, or `docs/` while
+  `docs/api-reference.md` advertises "wrap any sync or async callable".
+- Fix (performance): `match="fuzzy"` was unusable on realistic prompts.
+  `lexical_similarity` fed whole payloads to `difflib.SequenceMatcher(...,
+  autojunk=False)`, which is quadratic with the short-circuit heuristic
+  deliberately off -- one 40 KB comparison measured **17.7 seconds**, and
+  fuzzy matching runs up to `window` of them per call, so a multi-step replay
+  effectively hung. The quadratic half now compares a bounded head+tail sample
+  (2000 chars; prompts share a long boilerplate head and drift at the tail, so
+  both ends are where the signal is) while the linear token-Jaccard half still
+  reads the full text. Same case: 17.7 s -> 59 ms, blended score 0.8556 ->
+  0.8541. `autojunk=False` is kept: on long prose autojunk discards any
+  character appearing in >1% of the string, which wildly inflates the ratio.
+- Fix: `ReplayedError` and `DivergenceError` could not be pickled or copied.
+  Both take custom `__init__` signatures but left `args` as the single
+  rendered message, so pickle's default exception reduction called
+  `cls(<one string>)` and raised `TypeError: __init__() missing 2 required
+  positional arguments`. An agent fanning sub-agents over a
+  `ProcessPoolExecutor` got that cryptic error at the parent instead of the
+  `DivergenceError` this library calls the product. Both now define
+  `__reduce__`; a synthetic `Replayed_<Base>` subclass (built at runtime, so
+  unresolvable by name in a receiving process) degrades to plain
+  `ReplayedError` with its type/message/step intact.
+- Tests: `tests/test_review_regressions.py` and
+  `tests/test_review_regressions_anthropic.py` -- 27 tests pinning every fix
+  above, 20 of which fail against the pre-fix code (the rest guard against
+  over-correcting: default `compact` still works, plain functions still record
+  all positional args, a successful stream still records its chunks,
+  similarity bounding preserves ranking order). Each docstring states the
+  observable user-facing failure rather than the implementation. Every one of
+  these bugs lived in a path with no existing coverage.
+
 - Docs: **README restructured** -- it had grown to 747 lines mixing
   onboarding content with exhaustive reference material (full API tables,
   per-provider SDK internals, tested-version ranges, design/concurrency

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from .cli import _err_field, _fmt_ts, _ms, _preview, render_step
-from .trace import Event, Trace
+from .trace import Event, Trace, resolve_blobs
 
 try:
     import curses
@@ -55,6 +55,9 @@ class TuiState:
     status: str = ""
     prev_order: list[int] = field(default_factory=list)
     prev_filter: str = ""
+    # The owning trace's blob resolver, so externalized (v2) payloads render as
+    # their real content in the detail pane rather than as sha markers.
+    resolve: Any = None
 
 
 # -- pure logic -------------------------------------------------------------
@@ -120,10 +123,15 @@ def wrap_line(s: str, width: int) -> list[str]:
     ) or [""]
 
 
-def detail_lines(ev: Event, total: int, expanded: bool, width: int) -> list[str]:
+def detail_lines(
+    ev: Event, total: int, expanded: bool, width: int, resolve: Any = None
+) -> list[str]:
     """Right-pane detail for the selected event, wrapped to width. Compact mode
     reuses render_step (same as the line stepper); expanded pretty-prints the
-    request/response as indented JSON. Error events omit the response."""
+    request/response as indented JSON. Error events omit the response.
+
+    `resolve` is the trace's blob resolver, so a v2 trace shows its real
+    payloads here instead of the sha markers they are stored as."""
     if expanded:
         raw: list[str] = [
             f"step {ev.seq}/{total - 1}  {ev.kind} '{ev.name}'"
@@ -132,15 +140,15 @@ def detail_lines(ev: Event, total: int, expanded: bool, width: int) -> list[str]
             "",
             "request:",
         ]
-        raw += _json_block(ev.request)
+        raw += _json_block(resolve_blobs(ev.request, resolve))
         if ev.error:
             raw += ["", f"ERROR {_err_field(ev.error, 'type')}: "
                         f"{_err_field(ev.error, 'message')}"]
         else:
             raw += ["", "response:"]
-            raw += _json_block(ev.response)
+            raw += _json_block(resolve_blobs(ev.response, resolve))
     else:
-        raw = render_step(ev, total).splitlines()
+        raw = render_step(ev, total, resolve).splitlines()
     out: list[str] = []
     for line in raw:
         out.extend(wrap_line(line, width))
@@ -237,6 +245,7 @@ def _main_loop(stdscr: Any, trace: Trace) -> int:  # pragma: no cover - needs a 
     state = TuiState(
         events=trace.events, total=len(trace.events),
         order=list(range(len(trace.events))), sel=0, top=0,
+        resolve=trace.blob_resolver(),
     )
     while True:
         _draw(stdscr, state)
@@ -293,7 +302,9 @@ def _draw(stdscr: Any, state: TuiState) -> None:  # pragma: no cover - needs a t
 
     if state.order:
         ev = state.events[state.order[state.sel]]
-        for row, line in enumerate(detail_lines(ev, state.total, state.expanded, detail_w)):
+        for row, line in enumerate(
+            detail_lines(ev, state.total, state.expanded, detail_w, state.resolve)
+        ):
             if row >= body_h:
                 break
             _addstr_clip(stdscr, row + 1, detail_x, line, detail_w)

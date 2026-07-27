@@ -47,6 +47,20 @@ class ReplayedError(RewindError):
         self.step = step
         super().__init__(f"[replayed from step {step}] {original_type}: {message}")
 
+    def __reduce__(self) -> "tuple[Any, tuple[Any, ...]]":
+        # Without this, pickle/copy replay `Exception.__reduce__`, which calls
+        # cls(*self.args) -- and `args` is the single rendered message, not the
+        # three-argument signature above, so unpickling raises a confusing
+        # TypeError. An agent fanning work over a ProcessPoolExecutor would see
+        # that instead of the replay error it actually hit.
+        #
+        # Always reduces to plain ReplayedError, never the synthetic
+        # `Replayed_<Base>` subclass make_replayed_error may have raised: those
+        # classes are built at runtime and cannot be looked up by name in the
+        # receiving process. Degrading to the base keeps `except ReplayedError`
+        # (and the recorded type/message/step) intact across the boundary.
+        return (ReplayedError, (self.original_type, self.original_message, self.step))
+
 
 class _ReplayedResponseShim:
     """The slice of an HTTP response that error-recovery code commonly reads
@@ -215,6 +229,12 @@ class DivergenceError(RewindError):
         self.expected = expected
         self.got = got
         super().__init__(self._render())
+
+    def __reduce__(self) -> "tuple[Any, tuple[Any, ...]]":
+        # See ReplayedError.__reduce__: the custom signature makes the default
+        # exception pickling raise TypeError, which would mask the divergence
+        # this class exists to report when it crosses a process boundary.
+        return (DivergenceError, (self.step, self.reason, self.expected, self.got))
 
     def _render(self) -> str:
         lines = [f"Run diverged from trace at step {self.step}: {self.reason}"]
