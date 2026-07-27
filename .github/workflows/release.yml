@@ -1,33 +1,115 @@
 name: release
 
+# Publish to PyPI whenever `main` moves AND the entire `ci` gate is green.
+#
+# Deliberately still this file (rather than a job inside ci.yml): PyPI trusted
+# publishing is bound to a specific workflow FILENAME, so moving the publish
+# step into ci.yml would make PyPI reject the upload until the publisher config
+# is edited by hand. Keeping the name stable keeps that config valid.
+#
+# There is no tag trigger any more. The version in pyproject.toml is the single
+# source of truth; the tag is derived FROM it after a successful upload, never
+# the other way round. To cut a release: bump the version, update CHANGELOG.md,
+# merge to main. Green CI does the rest.
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: [main]
+  # Escape hatch: re-run a publish by hand (e.g. after a transient PyPI 5xx).
+  # Safe to press at any time -- the "already published?" check below makes a
+  # redundant run a no-op rather than an error.
+  workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install build
-      - run: python -m build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist/
-
   publish:
-    needs: build
+    # `workflow_run` fires on completion regardless of OUTCOME -- failure and
+    # cancellation included -- so this conclusion check IS the "tests pass"
+    # gate. Without it, a red CI run would still publish.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       id-token: write   # trusted publishing (no API token needed)
+      contents: write   # push the version tag + create the GitHub release
+
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+          # Pin the exact commit `ci` went green on. A `workflow_run` job
+          # otherwise checks out the default branch TIP, which may already have
+          # moved on -- publishing code the gate never actually ran against.
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read version from pyproject.toml
+        id: version
+        run: |
+          v=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+          echo "pyproject version: $v"
+
+      # Most pushes to main do NOT bump the version (docs, CI, refactors), so
+      # the common case for this workflow is "nothing to publish". Ask PyPI
+      # directly rather than inferring from tags or the changelog, and treat
+      # "already there" as success -- a docs commit must not turn main red.
+      - name: Check whether this version is already on PyPI
+        id: check
+        run: |
+          url="https://pypi.org/pypi/agent-rewind/${{ steps.version.outputs.value }}/json"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --retry 3 --retry-delay 5 "$url")
+          case "$code" in
+            404) echo "not on PyPI yet -- will publish"; echo "publish=true"  >> "$GITHUB_OUTPUT" ;;
+            200) echo "already on PyPI -- nothing to do"; echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            # Anything else (5xx, rate limit, DNS) is genuinely unknown. Fail
+            # loudly instead of guessing: skipping silently would drop a real
+            # release, and publishing blind would 400 on a duplicate.
+            *)   echo "::error::unexpected HTTP $code from PyPI while checking for an existing release"; exit 1 ;;
+          esac
+
+      - name: Build
+        if: steps.check.outputs.publish == 'true'
+        run: |
+          pip install build
+          python -m build
+
+      - name: Publish to PyPI
+        if: steps.check.outputs.publish == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+      # Tag only AFTER a successful upload, so a tag never advertises a release
+      # that does not exist on PyPI. Note this tag push does not re-trigger
+      # anything: `ci` runs on branch pushes and PRs, not tags, and this
+      # workflow no longer listens for tags at all -- so there is no loop.
+      - name: Tag and create the GitHub release
+        if: steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+
+          # Pull this version's CHANGELOG section for the release body: the
+          # lines between its own "## <version>" heading and the next "## ".
+          notes=$(awk -v v="$VERSION" '
+            $0 ~ "^## " v "( |$|\\()" { grab = 1; next }
+            grab && /^## / { exit }
+            grab { print }
+          ' CHANGELOG.md)
+          if [ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]; then
+            notes="See CHANGELOG.md for details."
+          fi
+          printf '%s\n' "$notes" > /tmp/notes.md
+
+          gh release create "v$VERSION" \
+            --title "v$VERSION" \
+            --notes-file /tmp/notes.md \
+            dist/*
