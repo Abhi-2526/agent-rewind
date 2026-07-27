@@ -111,6 +111,22 @@ addopts = "-q -p pytester"
 line-length = 100
 target-version = "py310"
 
+# Pin the rule SET explicitly instead of inheriting whatever ruff ships as its
+# default. This was previously implicit -- and ruff 0.16 expanded the default
+# selection from the classic pycodestyle/pyflakes core (~40 rules) to 413,
+# pulling in isort, flake8-simplify, bugbear, pyupgrade, bandit and more. Since
+# the `dev` extra installs `ruff` unpinned, CI's `ruff check src tests` silently
+# became a different linter on the next release and the lint gate broke
+# repo-wide: 327 errors on an untouched main, none of them regressions.
+#
+# E4/E7/E9/F is exactly what this project has always been linted against (the
+# per-file-ignores below already name those families). Keeping it here makes the
+# gate reproducible across ruff releases; adopting a broader set becomes a
+# deliberate commit with the fixes alongside it, rather than a dependency bump
+# that turns CI red on code nobody touched.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
 # The e2e scenario scripts are standalone, subprocess-driven battle-tested
 # assets (see tests/e2e/test_scenarios.py); they keep their compact script
 # style. The runner and everything else stay fully linted.
